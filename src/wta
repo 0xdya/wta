@@ -558,6 +558,13 @@ tui_pause() {
     read -r
 }
 
+# قراءة إدخال المستخدم مع حماية نص السؤال من المسح بـ Backspace
+tui_read() {
+    local color="$1" label="$2" __var="$3" prompt
+    prompt=$(printf '\001%b\002%s\001%b\002 ' "$color" "$label" "$CLR_RESET")
+    read -er -p "$prompt" "$__var"
+}
+
 # اختيار متصفح عبر fzf
 tui_pick_browser() {
     local i list="" sel idx
@@ -664,8 +671,7 @@ tui_manage_app() {
             *"Edit URL"*)
                 clear
                 echo -e "${CLR_PRIMARY}Current URL:${CLR_RESET} $url"
-                echo -e -n "${CLR_ACCENT}New URL (Enter to cancel):${CLR_RESET} "
-                read -er new_val
+                tui_read "$CLR_ACCENT" "New URL (Enter to cancel):" new_val
                 new_val=$(trim "$new_val")
                 if [ -n "$new_val" ]; then
                     new_val=$(normalize_url "$new_val")
@@ -677,8 +683,7 @@ tui_manage_app() {
             *"Edit Name"*)
                 clear
                 echo -e "${CLR_PRIMARY}Current Name:${CLR_RESET} $name"
-                echo -e -n "${CLR_ACCENT}New Name (Enter to cancel):${CLR_RESET} "
-                read -er new_val
+                tui_read "$CLR_ACCENT" "New Name (Enter to cancel):" new_val
                 new_val=$(trim "$new_val")
                 if [ -n "$new_val" ]; then
                     write_desktop_file "$file" "$new_val" "$url" "$icon" "$browser" "$slug" "$profile"
@@ -690,8 +695,7 @@ tui_manage_app() {
                 clear
                 echo -e "${CLR_PRIMARY}Current Icon:${CLR_RESET} $icon"
                 echo -e "${CLR_MUTED}Enter a local file path, image URL, or 'auto' to fetch automatically.${CLR_RESET}"
-                echo -e -n "${CLR_ACCENT}New Icon (Enter to cancel):${CLR_RESET} "
-                read -er new_val
+                tui_read "$CLR_ACCENT" "New Icon (Enter to cancel):" new_val
                 new_val=$(trim "$new_val")
                 if [ -n "$new_val" ]; then
                     if [ "$new_val" = "auto" ]; then
@@ -718,8 +722,7 @@ tui_manage_app() {
                 clear
                 echo -e "${CLR_PRIMARY}Current Profile:${CLR_RESET} $profile"
                 echo -e "${CLR_MUTED}Enter a custom directory path, or 'default' for isolated WTA profile.${CLR_RESET}"
-                echo -e -n "${CLR_ACCENT}New Profile Path (Enter to cancel):${CLR_RESET} "
-                read -er new_val
+                tui_read "$CLR_ACCENT" "New Profile Path (Enter to cancel):" new_val
                 new_val=$(trim "$new_val")
                 if [ -n "$new_val" ]; then
                     if [ "$new_val" = "default" ]; then
@@ -772,23 +775,20 @@ tui_create() {
     echo ""
 
     while true; do
-        echo -e -n "${CLR_PRIMARY}App name:${CLR_RESET} "
-        read -er name
+        tui_read "$CLR_PRIMARY" "App name:" name
         name=$(trim "$name")
         [ -n "$name" ] && break
         echo -e "${CLR_WARN}Name cannot be empty${CLR_RESET}"
     done
 
     while true; do
-        echo -e -n "${CLR_PRIMARY}URL:${CLR_RESET} "
-        read -er url
+        tui_read "$CLR_PRIMARY" "URL:" url
         url=$(trim "$url")
         [ -n "$url" ] && break
         echo -e "${CLR_WARN}URL cannot be empty${CLR_RESET}"
     done
 
-    echo -e -n "${CLR_PRIMARY}Icon (path or URL, Enter for auto):${CLR_RESET} "
-    read -er icon_src
+    tui_read "$CLR_PRIMARY" "Icon (path or URL, Enter for auto):" icon_src
     icon_src=$(trim "$icon_src")
 
     echo ""
