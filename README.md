@@ -6,7 +6,8 @@
 
 - curl
 - ImageMagick
-- Chromium أو أي متصفح مبني عليه مثل Brave, Vivaldi ... `المهم يدعم --app`
+- Chromium أو أي متصفح مبني عليه مثل Brave, Vivaldi, Helium ... `يدعم --app`
+- Firefox أو أي متصفح مبني عليه مثل Zen Browser, LibreWolf, Floorp ... `يعمل ببروفايل مستقل و userChrome.css`
 
 ### تثبيت المتطلبات
 

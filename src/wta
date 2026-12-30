@@ -2,9 +2,12 @@
 VERSION="2.0.3"
 apps="$HOME/.local/share/applications"
 icons="$HOME/.local/share/icons/wta"
+profiles="$HOME/.local/share/wta/profiles"
 
 # المتصفحات المبنية على Chromium (تدعم --app)
 chromium_based='chromium|chrome|brave|vivaldi|edge|opera|thorium|ungoogled|helium-browser'
+# المتصفحات المبنية على Firefox (تعمل ببروفايل مستقل و userChrome.css)
+firefox_based='firefox|zen-browser|zen-bin|librewolf|floorp|waterfox'
 
 desktop_dirs=(
     "$HOME/.local/share/applications"
@@ -22,9 +25,18 @@ usage() {
     echo "To remove: wta -r name"
     echo "To update: wta -u"
     echo ""
-    echo "Browser: uses your default browser if it is Chromium-based."
+    echo "Browser: uses your default browser if supported (Chromium or Firefox-based)."
     echo "Override with: WTA_BROWSER=brave wta name url"
     exit "${1:-1}"
+}
+
+# التحقق من نوع المتصفح
+is_firefox() {
+    echo "$1" | grep -qiE "$firefox_based"
+}
+
+is_supported() {
+    echo "$1" | grep -qiE "$chromium_based|$firefox_based"
 }
 
 # اسم الملف
@@ -71,7 +83,7 @@ try_icon() {
         curl -fsSL --max-time 10 -o "$tmp" "$src" 2>/dev/null || { rm -f "$tmp"; return 1; }
     fi
     "${im_cmd[@]}" "${tmp}[0]" -background none -resize 256x256 "$out" 2>/dev/null \
-      || "${im_cmd[@]}" -background none "svg:$tmp" -resize 256x256 "$out" 2>/dev/null
+      || "${im_cmd[@]}" -density 256 -background none "svg:$tmp" -resize 256x256 "$out" 2>/dev/null
     status=$?
     rm -f "$tmp"
     [ $status -ne 0 ] && rm -f "$out"
@@ -83,7 +95,7 @@ clean_exec() {
     sed -E 's/ %[a-zA-Z]//g; s/ @@u?//g'
 }
 
-# البحث عن المتصفحات المبنية على Chromium المثبتة في النظام
+# البحث عن المتصفحات المدعومة المثبتة في النظام
 find_browsers() {
     local dir f entry name cmd seen=""
     b_names=()
@@ -100,7 +112,7 @@ find_browsers() {
             echo "$entry" | grep -q '^Categories=.*WebBrowser' || continue
 
             cmd=$(echo "$entry" | sed -n 's/^Exec=//p' | head -n 1 | clean_exec)
-            echo "$cmd" | grep -qiE "$chromium_based" || continue
+            is_supported "$cmd" || continue
 
             name=$(echo "$entry" | sed -n 's/^Name=//p' | head -n 1)
             [ -z "$name" ] && continue
@@ -141,8 +153,8 @@ detect_browser() {
         for dir in "${desktop_dirs[@]}"; do
             if [ -f "$dir/$desktop_file" ]; then
                 cmd=$(sed -n 's/^Exec=//p' "$dir/$desktop_file" | head -n 1 | clean_exec)
-                # تحقق أنه مبني ع Chromium
-                if echo "$cmd" | grep -qiE "$chromium_based"; then
+                # تحقق أنه متصفح مدعوم
+                if is_supported "$cmd"; then
                     echo "$cmd"
                     return
                 fi
@@ -152,7 +164,8 @@ detect_browser() {
     fi
 
     for candidate in chromium chromium-browser google-chrome-stable google-chrome \
-                     brave brave-browser vivaldi microsoft-edge-stable; do
+                     brave brave-browser vivaldi microsoft-edge-stable helium-browser \
+                     zen-browser firefox librewolf floorp waterfox; do
         if command -v "$candidate" >/dev/null 2>&1; then
             echo "$candidate"
             return
@@ -160,6 +173,37 @@ detect_browser() {
     done
 
     echo "chromium"
+}
+
+# إعداد بروفايل مستقل لمتصفحات Firefox و Zen لإخفاء واجهة المتصفح
+setup_firefox_profile() {
+    local profile_dir="$1"
+    mkdir -p "$profile_dir/chrome"
+
+    cat > "$profile_dir/user.js" <<'EOF'
+user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.aboutwelcome.enabled", false);
+user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("browser.startup.page", 0);
+user_pref("browser.sessionstore.resume_from_crash", false);
+user_pref("zen.welcome-screen.seen", true);
+user_pref("zen.little-window.enabled", false);
+user_pref("zen.workspaces.continue-where-left-off", false);
+EOF
+
+    cat > "$profile_dir/chrome/userChrome.css" <<'EOF'
+#navigator-toolbox,
+#TabsToolbar,
+#nav-bar,
+#PersonalToolbar,
+#zen-appcontent-navbar-wrapper,
+#zen-sidebar-top-buttons,
+#zen-sidebar-splitter {
+    display: none !important;
+    visibility: collapse !important;
+}
+EOF
 }
 
 # عرض قائمة التطبيقات
@@ -173,7 +217,7 @@ list_apps() {
     fi
     for f in "${files[@]}"; do
         app_name=$(sed -n 's/^Name=//p' "$f")
-        app_url=$(sed -n 's/^Exec=.*--app="\([^"]*\)".*/\1/p' "$f")
+        app_url=$(sed -n -E 's/^Exec=.*"--app=([^"]*)".*/\1/p; s/^Exec=.*--app="([^"]*)".*/\1/p; s/^Exec=.*--new-window "([^"]*)".*/\1/p' "$f" | head -n 1)
         app_url="${app_url//\%\%/%}"
         echo "- $app_name ($app_url)"
     done
@@ -182,7 +226,7 @@ list_apps() {
 
 # الحذف
 remove_app() {
-    local target="$1" slug file icon
+    local target="$1" slug file icon file_slug
 
     slug=$(slugify "$target")
     file="$apps/wta-$slug.desktop"
@@ -199,10 +243,17 @@ remove_app() {
 
     # مسار الأيقونة يؤخذ من الملف نفسه
     icon=$(sed -n 's/^Icon=//p' "$file" | head -n 1)
+    file_slug=$(basename "$file" .desktop)
+    file_slug="${file_slug#wta-}"
+
     rm -f "$file"
     case "$icon" in
         "$icons"/*) rm -f "$icon" ;;
     esac
+    # حذف بروفايل Firefox/Zen إن وجد
+    [ -n "$file_slug" ] && [ -d "$profiles/$file_slug" ] && rm -rf "$profiles/$file_slug"
+
+    command -v update-desktop-database >/dev/null && update-desktop-database "$apps"
 
     echo "App removed"
     exit 0
@@ -268,15 +319,30 @@ create_app() {
     echo -e "\n Using browser: $browser"
 
     # ملف التطبيق
-    cat > "$apps/wta-$slug.desktop" <<EOF
+    if is_firefox "$browser"; then
+        local profile_dir="$profiles/$slug"
+        setup_firefox_profile "$profile_dir"
+        cat > "$apps/wta-$slug.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=$name
-Exec=$browser --app="${url//%/%%}" --ozone-platform-hint=auto
+Exec=$browser --profile "$profile_dir" --name "wta-$slug" --class "wta-$slug" --no-remote --new-window "${url//%/%%}"
+Icon=$icon
+StartupWMClass=wta-$slug
+Terminal=false
+Categories=Network;
+EOF
+    else
+        cat > "$apps/wta-$slug.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=$name
+Exec=$browser "--app=${url//%/%%}" --ozone-platform-hint=auto
 Icon=$icon
 Terminal=false
 Categories=Network;
 EOF
+    fi
 
     command -v update-desktop-database >/dev/null && update-desktop-database "$apps"
 
@@ -347,7 +413,7 @@ interactive() {
 
     find_browsers
     if [ ${#b_names[@]} -eq 0 ]; then
-        echo "No Chromium-based browser found"
+        echo "No supported browser found"
         exit 1
     fi
 
