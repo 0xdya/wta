@@ -6,6 +6,7 @@
 
 - curl
 - ImageMagick
+- fzf *(اختياري — لتشغيل الواجهة التفاعلية الكاملة في الطرفية)*
 - Chromium أو أي متصفح مبني عليه مثل Brave, Vivaldi, Helium ... `يدعم --app`
 - Firefox أو أي متصفح مبني عليه مثل Zen Browser, LibreWolf, Floorp ... `يعمل ببروفايل مستقل و userChrome.css`
 
@@ -69,6 +70,7 @@ WTA_BROWSER=brave wta AppName URL [icon]
 | الأمر | الوظيفة |
 |---|---|
 | `wta -l` | عرض التطبيقات التي أنشأتها |
+| `wta -e youtube` | تعديل تطبيق محدد (الرابط، الاسم، الأيقونة، المتصفح، البروفايل) |
 | `wta -u` | تحديث الأداة |
 | `wta -r youtube` | حذف تطبيق محدد |
 
