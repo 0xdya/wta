@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-VERSION="2.1.0"
+VERSION="2.1.1"
 apps="$HOME/.local/share/applications"
 icons="$HOME/.local/share/icons/wta"
 profiles="$HOME/.local/share/wta/profiles"
@@ -180,11 +180,11 @@ app_get_icon() {
 }
 
 app_get_browser() {
-    sed -n 's/^Exec=//p' "$1" | head -n 1 | sed -E 's/ ("?--app=|--profile |"?--profile-directory=).*$//'
+    sed -n 's/^Exec=//p' "$1" | head -n 1 | sed -E 's/ ("?--app=|--profile |"?--profile-directory=|"?--user-data-dir=).*$//'
 }
 
 app_get_profile() {
-    sed -n -E 's/^Exec=.*--profile "([^"]*)".*/\1/p; s/^Exec=.*"--profile-directory=([^"]*)".*/\1/p' "$1" | head -n 1
+    sed -n -E 's/^Exec=.*--profile "([^"]*)".*/\1/p; s/^Exec=.*"--profile-directory=([^"]*)".*/\1/p; s/^Exec=.*"--user-data-dir=([^"]*)".*/\1/p' "$1" | head -n 1
 }
 
 # البحث عن ملف التطبيق بالاسم أو الـ slug
@@ -347,25 +347,57 @@ find_firefox_profiles() {
 
     case "$browser" in
         *zen*)
-            bases=("$HOME/.zen" "$HOME/.var/app/app.zen_browser.zen/.zen")
+            bases=(
+                "$HOME/.zen"
+                "$HOME/.config/zen"
+                "$HOME/.var/app/app.zen_browser.zen/.zen"
+                "$HOME/.var/app/io.github.zen_browser.zen/.zen"
+            )
             ;;
         *librewolf*)
-            bases=("$HOME/.librewolf" "$HOME/.var/app/io.gitlab.librewolf-community/.librewolf")
+            bases=(
+                "$HOME/.librewolf"
+                "$HOME/.config/librewolf"
+                "$HOME/.var/app/io.gitlab.librewolf-community/.librewolf"
+            )
             ;;
         *floorp*)
-            bases=("$HOME/.floorp" "$HOME/.var/app/one.ablaze.floorp/.floorp")
+            bases=(
+                "$HOME/.floorp"
+                "$HOME/.config/floorp"
+                "$HOME/.var/app/one.ablaze.floorp/.floorp"
+            )
             ;;
         *waterfox*)
-            bases=("$HOME/.waterfox")
+            bases=(
+                "$HOME/.waterfox"
+                "$HOME/.config/waterfox"
+                "$HOME/.var/app/net.waterfox.waterfox/.waterfox"
+            )
             ;;
         *)
             bases=(
                 "$HOME/.mozilla/firefox"
+                "$HOME/.config/mozilla/firefox"
                 "$HOME/.var/app/org.mozilla.firefox/.mozilla/firefox"
                 "$HOME/snap/firefox/common/.mozilla/firefox"
             )
             ;;
     esac
+
+    # بحث احتياطي تلقائي في مجلد المستخدم إذا لم يُعثر على مسار قياسي
+    local found_base=0 bkey candidate
+    for base in "${bases[@]}"; do
+        [ -d "$base" ] && { found_base=1; break; }
+    done
+    if [ "$found_base" -eq 0 ]; then
+        bkey=$(basename "${browser%% *}" | sed -E 's/(-bin|-browser|-stable|-beta|-nightly)$//')
+        shopt -s nullglob
+        for candidate in "$HOME"/.* "$HOME/.config"/* "$HOME/.config"/*/*; do
+            [ -f "$candidate/profiles.ini" ] || continue
+            echo "$candidate" | grep -qi "$bkey" && bases+=("$candidate")
+        done
+    fi
 
     for base in "${bases[@]}"; do
         [ -d "$base" ] || continue
@@ -424,6 +456,17 @@ find_firefox_profiles() {
                 END { flush() }
             ' "$ini")
         fi
+
+        # مسح مباشر للمجلدات داخل مسار المتصفح لاكتشاف أي بروفايل إضافي تلقائيًا
+        shopt -s nullglob
+        for full in "$base"/*; do
+            [ -d "$full" ] || continue
+            [ -f "$full/cookies.sqlite" ] || [ -f "$full/prefs.js" ] || continue
+            case "$seen" in *"|$full|"*) continue ;; esac
+            seen="$seen|$full|"
+            p_names+=("$(basename "$full")")
+            p_paths+=("$full")
+        done
     done
 }
 
@@ -484,35 +527,64 @@ import_firefox_session() {
 # البحث عن بروفايلات متصفحات Chromium الموجودة على النظام
 find_chromium_profiles() {
     local browser="$1"
-    local base bases=() seen="" dir dname pname
+    local base bases=() seen="" dir dname pname found_base=0 bkey candidate
     c_names=()
     c_dirs=()
 
     case "$browser" in
         *helium*)
-            bases=("$HOME/.config/net.imput.helium")
+            bases=(
+                "$HOME/.config/net.imput.helium"
+                "$HOME/.var/app/net.imput.helium/config/net.imput.helium"
+            )
             ;;
         *brave*)
             bases=(
                 "$HOME/.config/BraveSoftware/Brave-Browser"
+                "$HOME/.config/BraveSoftware/Brave-Browser-Beta"
+                "$HOME/.config/BraveSoftware/Brave-Browser-Nightly"
                 "$HOME/.var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser"
+                "$HOME/snap/brave/current/.config/BraveSoftware/Brave-Browser"
             )
             ;;
         *vivaldi*)
-            bases=("$HOME/.config/vivaldi")
+            bases=(
+                "$HOME/.config/vivaldi"
+                "$HOME/.config/vivaldi-snapshot"
+                "$HOME/.var/app/com.vivaldi.Vivaldi/config/vivaldi"
+            )
             ;;
         *edge*)
-            bases=("$HOME/.config/microsoft-edge")
+            bases=(
+                "$HOME/.config/microsoft-edge"
+                "$HOME/.config/microsoft-edge-beta"
+                "$HOME/.config/microsoft-edge-dev"
+                "$HOME/.var/app/com.microsoft.Edge/config/microsoft-edge"
+            )
             ;;
         *opera*)
-            bases=("$HOME/.config/opera")
+            bases=(
+                "$HOME/.config/opera"
+                "$HOME/.config/opera-beta"
+                "$HOME/.config/opera-developer"
+                "$HOME/.var/app/com.opera.Opera/config/opera"
+                "$HOME/snap/opera/current/.config/opera"
+            )
             ;;
         *thorium*)
             bases=("$HOME/.config/thorium")
             ;;
+        *ungoogled*)
+            bases=(
+                "$HOME/.config/chromium"
+                "$HOME/.var/app/io.github.ungoogled_software.ungoogled_chromium/config/chromium"
+            )
+            ;;
         *google-chrome*|*chrome*)
             bases=(
                 "$HOME/.config/google-chrome"
+                "$HOME/.config/google-chrome-beta"
+                "$HOME/.config/google-chrome-unstable"
                 "$HOME/.var/app/com.google.Chrome/config/google-chrome"
             )
             ;;
@@ -520,14 +592,28 @@ find_chromium_profiles() {
             bases=(
                 "$HOME/.config/chromium"
                 "$HOME/.var/app/org.chromium.Chromium/config/chromium"
+                "$HOME/snap/chromium/common/chromium"
             )
             ;;
     esac
 
+    # بحث احتياطي تلقائي في ~/.config و Flatpak عن أي متصفح Chromium آخر غير مدرج
+    for base in "${bases[@]}"; do
+        [ -d "$base" ] && { found_base=1; break; }
+    done
+    if [ "$found_base" -eq 0 ]; then
+        bkey=$(basename "${browser%% *}" | sed -E 's/(-bin|-browser|-stable|-beta|-dev|-nightly)$//')
+        shopt -s nullglob
+        for candidate in "$HOME/.config"/* "$HOME/.config"/*/* "$HOME/.var/app"/*/config/*; do
+            [ -f "$candidate/Local State" ] || continue
+            echo "$candidate" | grep -qi "$bkey" && bases+=("$candidate")
+        done
+    fi
+
     for base in "${bases[@]}"; do
         [ -d "$base" ] || continue
 
-        # قراءة الأسماء الحقيقية من Local State إن توفر python3
+        # قراءة الأسماء الحقيقية والبريد الإلكتروني من Local State إن توفر python3
         if [ -f "$base/Local State" ] && command -v python3 >/dev/null 2>&1; then
             while IFS=$'\t' read -r dname pname; do
                 [ -z "$dname" ] && continue
@@ -542,20 +628,27 @@ try:
     data = json.load(open(sys.argv[1], encoding="utf-8"))
     cache = data.get("profile", {}).get("info_cache", {})
     for k, v in cache.items():
+        if k in ("System Profile", "Guest Profile"):
+            continue
         name = (v.get("name") or k).replace("\t", " ").replace("\n", " ")
-        print(f"{k}\t{name}")
+        user = (v.get("user_name") or "").replace("\t", " ").replace("\n", " ")
+        label = f"{name} <{user}>" if user and user != name else name
+        print(f"{k}\t{label}")
 except Exception:
     pass
 PY
             )
         fi
 
-        # fallback: مسح مجلدات Default و Profile * مباشرة
+        # مسح مباشر لمجلدات البروفايلات داخل مسار المتصفح (يعمل حتى بدون python3)
         shopt -s nullglob
-        for dir in "$base/Default" "$base"/Profile\ *; do
+        for dir in "$base"/*; do
             [ -d "$dir" ] || continue
             [ -f "$dir/Preferences" ] || continue
             dname=$(basename "$dir")
+            case "$dname" in
+                "System Profile"|"Guest Profile") continue ;;
+            esac
             case "$seen" in *"|$dname|"*) continue ;; esac
             seen="$seen|$dname|"
             c_dirs+=("$dname")
@@ -570,16 +663,20 @@ write_desktop_file() {
 
     mkdir -p "$apps"
     if is_firefox "$browser"; then
+        local remote_flag=""
         [ -z "$profile_dir" ] && profile_dir="$profiles/$slug"
-        # تجهيز البروفايل فقط إذا كان ضمن مجلد wta ولم يُنشأ بعد
+        # تجهيز البروفايل وإضافة --no-remote فقط للبروفايل المستقل الخاص بـ wta
         case "$profile_dir" in
-            "$profiles"/*) [ -f "$profile_dir/chrome/userChrome.css" ] || setup_firefox_profile "$profile_dir" ;;
+            "$profiles"/*)
+                [ -f "$profile_dir/chrome/userChrome.css" ] || setup_firefox_profile "$profile_dir"
+                remote_flag="--no-remote "
+                ;;
         esac
         cat > "$file" <<EOF
 [Desktop Entry]
 Type=Application
 Name=$name
-Exec=$browser --profile "$profile_dir" --name "wta-$slug" --class "wta-$slug" --no-remote --new-window "${url//%/%%}"
+Exec=$browser --profile "$profile_dir" --name "wta-$slug" --class "wta-$slug" ${remote_flag}--new-window "${url//%/%%}"
 Icon=$icon
 StartupWMClass=wta-$slug
 Terminal=false
@@ -587,7 +684,17 @@ Categories=Network;
 EOF
     else
         local prof_arg=""
-        [ -n "$profile_dir" ] && prof_arg="\"--profile-directory=$profile_dir\" "
+        if [ -n "$profile_dir" ]; then
+            case "$profile_dir" in
+                /*)
+                    mkdir -p "$profile_dir"
+                    prof_arg="\"--user-data-dir=$profile_dir\" "
+                    ;;
+                *)
+                    prof_arg="\"--profile-directory=$profile_dir\" "
+                    ;;
+            esac
+        fi
         cat > "$file" <<EOF
 [Desktop Entry]
 Type=Application
@@ -1013,39 +1120,98 @@ tui_pick_source_profile() {
     return 0
 }
 
-# اختيار بروفايل لمتصفحات Chromium عبر fzf
+# اختيار بروفايل التشغيل لتطبيقات Firefox / Zen تلقائيًا عبر fzf
+tui_pick_firefox_profile_target() {
+    local browser="$1" slug="$2"
+    local i list="" sel idx
+
+    chosen_target_profile=""
+    find_firefox_profiles "$browser"
+
+    list+="DEFAULT"$'\t'"○  Isolated WTA profile (recommended)  ($profiles/$slug)"$'\n'
+    for i in "${!p_names[@]}"; do
+        list+="${i}"$'\t'"◉  ${p_names[$i]}  ($(basename "${p_paths[$i]}"))"$'\n'
+    done
+    list+="CUSTOM"$'\t'"✎  Enter custom path manually..."$'\n'
+
+    sel=$(printf '%s' "$list" | tui_fzf \
+        --delimiter=$'\t' \
+        --with-nth=2 \
+        --border-label=" Select Profile " \
+        --prompt="  " \
+        --header="Auto-detected profiles for $browser • Esc to cancel") || return 1
+
+    idx="${sel%%$'\t'*}"
+    case "$idx" in
+        DEFAULT)
+            chosen_target_profile="$profiles/$slug"
+            ;;
+        CUSTOM)
+            clear
+            echo -e "${CLR_MUTED}Enter a custom directory path, or leave empty to cancel.${CLR_RESET}"
+            tui_read "$CLR_ACCENT" "Custom Profile Path:" chosen_target_profile
+            chosen_target_profile=$(trim "$chosen_target_profile")
+            [ -n "$chosen_target_profile" ] || return 1
+            chosen_target_profile="${chosen_target_profile/#\~/$HOME}"
+            ;;
+        *)
+            chosen_target_profile="${p_paths[$idx]}"
+            ;;
+    esac
+    return 0
+}
+
+# اختيار بروفايل لمتصفحات Chromium عبر fzf (مع دعم البروفايل المعزول والمسار المخصص)
 tui_pick_chromium_profile() {
-    local browser="$1" only_if_multi="${2:-1}"
+    local browser="$1" only_if_multi="${2:-1}" slug="${3:-}"
     local i list="" sel idx
 
     chosen_chromium_profile=""
     find_chromium_profiles "$browser"
-    if [ ${#c_dirs[@]} -eq 0 ]; then
-        if [ "$only_if_multi" -eq 0 ]; then
-            clear
-            echo -e "${CLR_WARN}No profiles found for: $browser${CLR_RESET}"
-            tui_pause
-        fi
-        return 1
-    fi
-    # لا نزعج المستخدم إذا كان هناك بروفايل واحد فقط أثناء الإنشاء
+
+    # أثناء الإنشاء: لا نزعج المستخدم إذا كان هناك بروفايل واحد فقط
     if [ "$only_if_multi" -eq 1 ] && [ ${#c_dirs[@]} -le 1 ]; then
         return 0
     fi
 
+    if [ "$only_if_multi" -eq 0 ]; then
+        list+="AUTO"$'\t'"○  Browser default (auto)"$'\n'
+    fi
     for i in "${!c_dirs[@]}"; do
         list+="${i}"$'\t'"◉  ${c_names[$i]}  (${c_dirs[$i]})"$'\n'
     done
+    if [ "$only_if_multi" -eq 0 ]; then
+        [ -n "$slug" ] && list+="ISOLATED"$'\t'"⊕  Isolated WTA profile  ($profiles/$slug)"$'\n'
+        list+="CUSTOM"$'\t'"✎  Enter custom profile name or data dir..."$'\n'
+    fi
 
     sel=$(printf '%s' "$list" | tui_fzf \
         --delimiter=$'\t' \
         --with-nth=2 \
         --border-label=" Select Browser Profile " \
         --prompt="  " \
-        --header="Choose which profile this app will use • Esc for default") || return 1
+        --header="Auto-detected profiles for $browser • Esc to cancel") || return 1
 
     idx="${sel%%$'\t'*}"
-    chosen_chromium_profile="${c_dirs[$idx]}"
+    case "$idx" in
+        AUTO)
+            chosen_chromium_profile=""
+            ;;
+        ISOLATED)
+            chosen_chromium_profile="$profiles/$slug"
+            ;;
+        CUSTOM)
+            clear
+            echo -e "${CLR_MUTED}Enter a Chromium profile name (e.g. Profile 1) or a full directory path.${CLR_RESET}"
+            tui_read "$CLR_ACCENT" "Profile name or path:" chosen_chromium_profile
+            chosen_chromium_profile=$(trim "$chosen_chromium_profile")
+            [ -n "$chosen_chromium_profile" ] || return 1
+            chosen_chromium_profile="${chosen_chromium_profile/#\~/$HOME}"
+            ;;
+        *)
+            chosen_chromium_profile="${c_dirs[$idx]}"
+            ;;
+    esac
     return 0
 }
 
@@ -1108,10 +1274,10 @@ tui_manage_app() {
         if is_firefox "$browser"; then
             opts+=(
                 "⤓  Import Cookies & Logins from Profile"
-                "⊞  Edit Profile Path"
+                "⊞  Change Profile"
             )
         else
-            opts+=("⊞  Select Browser Profile")
+            opts+=("⊞  Change Profile")
         fi
         opts+=(
             "≡  Open .desktop File"
@@ -1189,14 +1355,6 @@ tui_manage_app() {
                     tui_pause
                 fi
                 ;;
-            *"Select Browser Profile"*)
-                if tui_pick_chromium_profile "$browser" 0 && [ -n "$chosen_chromium_profile" ]; then
-                    write_desktop_file "$file" "$name" "$url" "$icon" "$browser" "$slug" "$chosen_chromium_profile"
-                    clear
-                    echo -e "${CLR_SUCCESS}Profile updated: $chosen_chromium_profile${CLR_RESET}"
-                    tui_pause
-                fi
-                ;;
             *"Import Cookies & Logins"*)
                 if tui_pick_source_profile "$browser" 0 && [ -n "$chosen_source_profile" ]; then
                     clear
@@ -1206,21 +1364,21 @@ tui_manage_app() {
                     tui_pause
                 fi
                 ;;
-            *"Edit Profile Path"*)
-                clear
-                echo -e "${CLR_PRIMARY}Current Profile:${CLR_RESET} $profile"
-                echo -e "${CLR_MUTED}Enter a custom directory path, or 'default' for isolated WTA profile.${CLR_RESET}"
-                tui_read "$CLR_ACCENT" "New Profile Path (Enter to cancel):" new_val
-                new_val=$(trim "$new_val")
-                if [ -n "$new_val" ]; then
-                    if [ "$new_val" = "default" ]; then
-                        new_val="$profiles/$slug"
-                    else
-                        new_val="${new_val/#\~/$HOME}"
+            *"Change Profile"*)
+                if is_firefox "$browser"; then
+                    if tui_pick_firefox_profile_target "$browser" "$slug" && [ -n "$chosen_target_profile" ]; then
+                        write_desktop_file "$file" "$name" "$url" "$icon" "$browser" "$slug" "$chosen_target_profile"
+                        clear
+                        echo -e "${CLR_SUCCESS}Profile updated: $chosen_target_profile${CLR_RESET}"
+                        tui_pause
                     fi
-                    write_desktop_file "$file" "$name" "$url" "$icon" "$browser" "$slug" "$new_val"
-                    echo -e "${CLR_SUCCESS}Profile path updated: $new_val${CLR_RESET}"
-                    tui_pause
+                else
+                    if tui_pick_chromium_profile "$browser" 0 "$slug"; then
+                        write_desktop_file "$file" "$name" "$url" "$icon" "$browser" "$slug" "$chosen_chromium_profile"
+                        clear
+                        echo -e "${CLR_SUCCESS}Profile updated: ${chosen_chromium_profile:-default}${CLR_RESET}"
+                        tui_pause
+                    fi
                 fi
                 ;;
             *"Open .desktop File"*)
