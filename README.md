@@ -75,6 +75,18 @@ wta AppName URL [icon]
 WTA_BROWSER=brave wta AppName URL [icon]
 ```
 
+لتحديد بروفايل محدد في متصفحات Chromium (في حال وجود أكثر من بروفايل):
+
+```bash
+WTA_BROWSER=helium-browser WTA_PROFILE="Profile 1" wta AppName URL [icon]
+```
+
+لاستيراد الكوكيز وبيانات تسجيل الدخول من بروفايل Firefox / Zen موجود:
+
+```bash
+WTA_BROWSER=zen-browser WTA_IMPORT_PROFILE=~/.zen/my-profile wta AppName URL [icon]
+```
+
 ## أوامر أخرى
 
 | الأمر | الوظيفة |

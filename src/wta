@@ -38,6 +38,7 @@ usage() {
     echo ""
     echo "Browser: uses your default browser if supported (Chromium or Firefox-based)."
     echo "Override with: WTA_BROWSER=brave wta name url"
+    echo "Import Firefox/Zen session: WTA_IMPORT_PROFILE=/path/to/profile wta name url"
     exit "${1:-1}"
 }
 
@@ -178,11 +179,11 @@ app_get_icon() {
 }
 
 app_get_browser() {
-    sed -n 's/^Exec=//p' "$1" | head -n 1 | sed -E 's/ ("?--app=|--profile ).*$//'
+    sed -n 's/^Exec=//p' "$1" | head -n 1 | sed -E 's/ ("?--app=|--profile |"?--profile-directory=).*$//'
 }
 
 app_get_profile() {
-    sed -n -E 's/^Exec=.*--profile "([^"]*)".*/\1/p' "$1" | head -n 1
+    sed -n -E 's/^Exec=.*--profile "([^"]*)".*/\1/p; s/^Exec=.*"--profile-directory=([^"]*)".*/\1/p' "$1" | head -n 1
 }
 
 # البحث عن ملف التطبيق بالاسم أو الـ slug
@@ -310,6 +311,258 @@ EOF
 EOF
 }
 
+# استخراج الدومين الأساسي من الرابط (مثل reddit.com من www.reddit.com)
+base_domain_of() {
+    local host
+    host=$(echo "$1" | sed -E 's|^https?://||; s|/.*$||; s|:.*$||; s|^www\.||')
+    echo "$host" | awk -F. '{
+        if (NF <= 2) { print $0 }
+        else if ($(NF-1) ~ /^(co|com|org|net|gov|edu)$/ && length($NF) == 2) { print $(NF-2)"."$(NF-1)"."$NF }
+        else { print $(NF-1)"."$NF }
+    }'
+}
+
+# نسخ قاعدة بيانات SQLite مع ملفات WAL بأمان حتى لو كان المتصفح يعمل
+copy_sqlite() {
+    local src="$1" dst="$2"
+    [ -f "$src" ] || return 1
+    rm -f "$dst" "${dst}-wal" "${dst}-shm"
+    cp -f "$src" "$dst" || return 1
+    [ -f "${src}-wal" ] && cp -f "${src}-wal" "${dst}-wal"
+    [ -f "${src}-shm" ] && cp -f "${src}-shm" "${dst}-shm"
+    if command -v sqlite3 >/dev/null 2>&1; then
+        sqlite3 "$dst" "PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null 2>&1 \
+            && rm -f "${dst}-wal" "${dst}-shm"
+    fi
+    return 0
+}
+
+# البحث عن بروفايلات Firefox / Zen الموجودة على النظام
+find_firefox_profiles() {
+    local browser="$1"
+    local base bases=() seen="" db store_id pname ppath full rel ini
+    p_names=()
+    p_paths=()
+
+    case "$browser" in
+        *zen*)
+            bases=("$HOME/.zen" "$HOME/.var/app/app.zen_browser.zen/.zen")
+            ;;
+        *librewolf*)
+            bases=("$HOME/.librewolf" "$HOME/.var/app/io.gitlab.librewolf-community/.librewolf")
+            ;;
+        *floorp*)
+            bases=("$HOME/.floorp" "$HOME/.var/app/one.ablaze.floorp/.floorp")
+            ;;
+        *waterfox*)
+            bases=("$HOME/.waterfox")
+            ;;
+        *)
+            bases=(
+                "$HOME/.mozilla/firefox"
+                "$HOME/.var/app/org.mozilla.firefox/.mozilla/firefox"
+                "$HOME/snap/firefox/common/.mozilla/firefox"
+            )
+            ;;
+    esac
+
+    for base in "${bases[@]}"; do
+        [ -d "$base" ] || continue
+
+        # قراءة مجموعات البروفايلات (Profile Groups في Zen و Firefox الحديث)
+        if [ -d "$base/Profile Groups" ] && command -v sqlite3 >/dev/null 2>&1; then
+            local dbs=()
+            store_id=$(sed -n 's/^StoreID=//p' "$base/profiles.ini" 2>/dev/null | head -n 1)
+            [ -n "$store_id" ] && [ -f "$base/Profile Groups/$store_id.sqlite" ] && dbs+=("$base/Profile Groups/$store_id.sqlite")
+            shopt -s nullglob
+            for db in "$base/Profile Groups"/*.sqlite; do
+                [ "$db" = "$base/Profile Groups/$store_id.sqlite" ] && continue
+                dbs+=("$db")
+            done
+            for db in "${dbs[@]}"; do
+                while IFS=$'\t' read -r pname ppath; do
+                    [ -z "$ppath" ] && continue
+                    full="$base/$ppath"
+                    [ -d "$full" ] || continue
+                    [ -f "$full/cookies.sqlite" ] || [ -f "$full/prefs.js" ] || continue
+                    case "$seen" in *"|$full|"*) continue ;; esac
+                    seen="$seen|$full|"
+                    p_names+=("${pname:-$ppath}")
+                    p_paths+=("$full")
+                done < <(sqlite3 -separator $'\t' -readonly "file:$db?immutable=1" \
+                    "SELECT name, path FROM Profiles ORDER BY id;" 2>/dev/null)
+            done
+        fi
+
+        # قراءة profiles.ini التقليدي
+        ini="$base/profiles.ini"
+        if [ -f "$ini" ]; then
+            while IFS=$'\t' read -r pname rel ppath; do
+                [ -z "$ppath" ] && continue
+                if [ "$rel" = "0" ]; then
+                    full="$ppath"
+                else
+                    full="$base/$ppath"
+                fi
+                [ -d "$full" ] || continue
+                [ -f "$full/cookies.sqlite" ] || [ -f "$full/prefs.js" ] || continue
+                case "$seen" in *"|$full|"*) continue ;; esac
+                seen="$seen|$full|"
+                p_names+=("${pname:-$(basename "$full")}")
+                p_paths+=("$full")
+            done < <(awk -F= '
+                function flush() {
+                    if (in_prof && path != "") printf "%s\t%s\t%s\n", name, (rel == "" ? "1" : rel), path
+                    name=""; rel=""; path=""
+                }
+                /^\[Profile/ { flush(); in_prof=1; next }
+                /^\[/        { flush(); in_prof=0; next }
+                in_prof && $1=="Name"       { name=$2 }
+                in_prof && $1=="IsRelative" { rel=$2 }
+                in_prof && $1=="Path"       { path=$2 }
+                END { flush() }
+            ' "$ini")
+        fi
+    done
+}
+
+# نقل الكوكيز وبيانات تسجيل الدخول وتخزين الموقع من بروفايل موجود إلى بروفايل التطبيق
+import_firefox_session() {
+    local src="$1" dst="$2" url="$3"
+    local f base_dom d copied=()
+
+    src="${src/#\~/$HOME}"
+    if [ ! -d "$src" ]; then
+        echo "Source profile not found: $src"
+        return 1
+    fi
+    if [ "$(realpath "$src" 2>/dev/null)" = "$(realpath "$dst" 2>/dev/null)" ]; then
+        return 0
+    fi
+
+    mkdir -p "$dst"
+
+    # الكوكيز وصلاحيات المواقع
+    copy_sqlite "$src/cookies.sqlite" "$dst/cookies.sqlite" && copied+=("cookies")
+    copy_sqlite "$src/permissions.sqlite" "$dst/permissions.sqlite"
+
+    # كلمات المرور المحفوظة ومفاتيح التشفير والشهادات
+    local auth_copied=0
+    for f in key4.db logins.json logins-backup.json cert9.db pkcs11.txt containers.json; do
+        if [ -f "$src/$f" ]; then
+            cp -f "$src/$f" "$dst/$f" && auth_copied=1
+        fi
+    done
+    [ $auth_copied -eq 1 ] && copied+=("logins")
+
+    # تخزين الموقع المحلي (LocalStorage / IndexedDB) الخاص بدومين التطبيق
+    if [ -n "$url" ] && [ -d "$src/storage/default" ]; then
+        base_dom=$(base_domain_of "$url")
+        if [ -n "$base_dom" ]; then
+            mkdir -p "$dst/storage/default"
+            copy_sqlite "$src/storage.sqlite" "$dst/storage.sqlite"
+            copy_sqlite "$src/storage/ls-archive.sqlite" "$dst/storage/ls-archive.sqlite"
+            local st_count=0
+            shopt -s nullglob
+            for d in "$src/storage/default"/*"$base_dom"*; do
+                [ -e "$d" ] || continue
+                rm -rf "$dst/storage/default/$(basename "$d")"
+                cp -a "$d" "$dst/storage/default/" && st_count=$((st_count + 1))
+            done
+            [ $st_count -gt 0 ] && copied+=("site-storage($st_count)")
+        fi
+    fi
+
+    if [ ${#copied[@]} -gt 0 ]; then
+        echo "Imported from $(basename "$src"): ${copied[*]}"
+    else
+        echo "No session files found in: $src"
+    fi
+}
+
+# البحث عن بروفايلات متصفحات Chromium الموجودة على النظام
+find_chromium_profiles() {
+    local browser="$1"
+    local base bases=() seen="" dir dname pname
+    c_names=()
+    c_dirs=()
+
+    case "$browser" in
+        *helium*)
+            bases=("$HOME/.config/net.imput.helium")
+            ;;
+        *brave*)
+            bases=(
+                "$HOME/.config/BraveSoftware/Brave-Browser"
+                "$HOME/.var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser"
+            )
+            ;;
+        *vivaldi*)
+            bases=("$HOME/.config/vivaldi")
+            ;;
+        *edge*)
+            bases=("$HOME/.config/microsoft-edge")
+            ;;
+        *opera*)
+            bases=("$HOME/.config/opera")
+            ;;
+        *thorium*)
+            bases=("$HOME/.config/thorium")
+            ;;
+        *google-chrome*|*chrome*)
+            bases=(
+                "$HOME/.config/google-chrome"
+                "$HOME/.var/app/com.google.Chrome/config/google-chrome"
+            )
+            ;;
+        *)
+            bases=(
+                "$HOME/.config/chromium"
+                "$HOME/.var/app/org.chromium.Chromium/config/chromium"
+            )
+            ;;
+    esac
+
+    for base in "${bases[@]}"; do
+        [ -d "$base" ] || continue
+
+        # قراءة الأسماء الحقيقية من Local State إن توفر python3
+        if [ -f "$base/Local State" ] && command -v python3 >/dev/null 2>&1; then
+            while IFS=$'\t' read -r dname pname; do
+                [ -z "$dname" ] && continue
+                [ -d "$base/$dname" ] || continue
+                case "$seen" in *"|$dname|"*) continue ;; esac
+                seen="$seen|$dname|"
+                c_dirs+=("$dname")
+                c_names+=("${pname:-$dname}")
+            done < <(python3 - "$base/Local State" <<'PY' 2>/dev/null
+import json, sys
+try:
+    data = json.load(open(sys.argv[1], encoding="utf-8"))
+    cache = data.get("profile", {}).get("info_cache", {})
+    for k, v in cache.items():
+        name = (v.get("name") or k).replace("\t", " ").replace("\n", " ")
+        print(f"{k}\t{name}")
+except Exception:
+    pass
+PY
+            )
+        fi
+
+        # fallback: مسح مجلدات Default و Profile * مباشرة
+        shopt -s nullglob
+        for dir in "$base/Default" "$base"/Profile\ *; do
+            [ -d "$dir" ] || continue
+            [ -f "$dir/Preferences" ] || continue
+            dname=$(basename "$dir")
+            case "$seen" in *"|$dname|"*) continue ;; esac
+            seen="$seen|$dname|"
+            c_dirs+=("$dname")
+            c_names+=("$dname")
+        done
+    done
+}
+
 # كتابة ملف .desktop للتطبيق
 write_desktop_file() {
     local file="$1" name="$2" url="$3" icon="$4" browser="$5" slug="$6" profile_dir="$7"
@@ -332,11 +585,13 @@ Terminal=false
 Categories=Network;
 EOF
     else
+        local prof_arg=""
+        [ -n "$profile_dir" ] && prof_arg="\"--profile-directory=$profile_dir\" "
         cat > "$file" <<EOF
 [Desktop Entry]
 Type=Application
 Name=$name
-Exec=$browser "--app=${url//%/%%}" --ozone-platform-hint=auto
+Exec=$browser ${prof_arg}"--app=${url//%/%%}" --ozone-platform-hint=auto
 Icon=$icon
 Terminal=false
 Categories=Network;
@@ -434,7 +689,17 @@ create_app() {
     browser=$(detect_browser)
     echo -e "\n Using browser: $browser"
 
-    write_desktop_file "$apps/wta-$slug.desktop" "$name" "$url" "$resolved_icon" "$browser" "$slug" ""
+    local init_profile=""
+    if ! is_firefox "$browser"; then
+        init_profile="${chosen_chromium_profile:-$WTA_PROFILE}"
+    fi
+    write_desktop_file "$apps/wta-$slug.desktop" "$name" "$url" "$resolved_icon" "$browser" "$slug" "$init_profile"
+
+    # نقل الكوكيز وبيانات تسجيل الدخول من بروفايل موجود إن تم تحديده
+    local src_prof="${chosen_source_profile:-$WTA_IMPORT_PROFILE}"
+    if is_firefox "$browser" && [ -n "$src_prof" ]; then
+        import_firefox_session "$src_prof" "$profiles/$slug" "$url"
+    fi
 
     echo "App created"
 }
@@ -591,6 +856,78 @@ tui_pick_browser() {
     return 0
 }
 
+# اختيار بروفايل لنقل الكوكيز وتسجيل الدخول منه عبر fzf
+tui_pick_source_profile() {
+    local browser="$1" allow_skip="${2:-1}"
+    local i list="" sel idx
+
+    chosen_source_profile=""
+    find_firefox_profiles "$browser"
+    if [ ${#p_names[@]} -eq 0 ]; then
+        if [ "$allow_skip" -eq 0 ]; then
+            clear
+            echo -e "${CLR_WARN}No existing browser profiles found for: $browser${CLR_RESET}"
+            tui_pause
+        fi
+        return 1
+    fi
+
+    if [ "$allow_skip" -eq 1 ]; then
+        list+="SKIP"$'\t'"○  Start fresh (clean profile, no cookies)"$'\n'
+    fi
+    for i in "${!p_names[@]}"; do
+        list+="${i}"$'\t'"◉  Import from: ${p_names[$i]}  ($(basename "${p_paths[$i]}"))"$'\n'
+    done
+
+    sel=$(printf '%s' "$list" | tui_fzf \
+        --delimiter=$'\t' \
+        --with-nth=2 \
+        --border-label=" Import Cookies & Logins " \
+        --prompt="  " \
+        --header="Copy cookies, logins & site data into this app • Esc to skip") || return 1
+
+    idx="${sel%%$'\t'*}"
+    [ "$idx" = "SKIP" ] && return 0
+    chosen_source_profile="${p_paths[$idx]}"
+    return 0
+}
+
+# اختيار بروفايل لمتصفحات Chromium عبر fzf
+tui_pick_chromium_profile() {
+    local browser="$1" only_if_multi="${2:-1}"
+    local i list="" sel idx
+
+    chosen_chromium_profile=""
+    find_chromium_profiles "$browser"
+    if [ ${#c_dirs[@]} -eq 0 ]; then
+        if [ "$only_if_multi" -eq 0 ]; then
+            clear
+            echo -e "${CLR_WARN}No profiles found for: $browser${CLR_RESET}"
+            tui_pause
+        fi
+        return 1
+    fi
+    # لا نزعج المستخدم إذا كان هناك بروفايل واحد فقط أثناء الإنشاء
+    if [ "$only_if_multi" -eq 1 ] && [ ${#c_dirs[@]} -le 1 ]; then
+        return 0
+    fi
+
+    for i in "${!c_dirs[@]}"; do
+        list+="${i}"$'\t'"◉  ${c_names[$i]}  (${c_dirs[$i]})"$'\n'
+    done
+
+    sel=$(printf '%s' "$list" | tui_fzf \
+        --delimiter=$'\t' \
+        --with-nth=2 \
+        --border-label=" Select Browser Profile " \
+        --prompt="  " \
+        --header="Choose which profile this app will use • Esc for default") || return 1
+
+    idx="${sel%%$'\t'*}"
+    chosen_chromium_profile="${c_dirs[$idx]}"
+    return 0
+}
+
 # اختيار تطبيق من القائمة مع معاينة مباشرة
 tui_pick_app() {
     local prompt_label="${1:-Select App}"
@@ -648,7 +985,12 @@ tui_manage_app() {
             "⇄  Change Browser"
         )
         if is_firefox "$browser"; then
-            opts+=("⊞  Edit Profile Path")
+            opts+=(
+                "⤓  Import Cookies & Logins from Profile"
+                "⊞  Edit Profile Path"
+            )
+        else
+            opts+=("⊞  Select Browser Profile")
         fi
         opts+=(
             "≡  Open .desktop File"
@@ -711,10 +1053,35 @@ tui_manage_app() {
             *"Change Browser"*)
                 if tui_pick_browser; then
                     local next_profile=""
-                    is_firefox "$chosen_browser" && next_profile="${profile:-$profiles/$slug}"
+                    if is_firefox "$chosen_browser"; then
+                        case "$profile" in
+                            /*) next_profile="$profile" ;;
+                            *) next_profile="$profiles/$slug" ;;
+                        esac
+                    else
+                        tui_pick_chromium_profile "$chosen_browser" 1 || true
+                        next_profile="$chosen_chromium_profile"
+                    fi
                     write_desktop_file "$file" "$name" "$url" "$icon" "$chosen_browser" "$slug" "$next_profile"
                     clear
                     echo -e "${CLR_SUCCESS}Browser updated: $chosen_browser${CLR_RESET}"
+                    tui_pause
+                fi
+                ;;
+            *"Select Browser Profile"*)
+                if tui_pick_chromium_profile "$browser" 0 && [ -n "$chosen_chromium_profile" ]; then
+                    write_desktop_file "$file" "$name" "$url" "$icon" "$browser" "$slug" "$chosen_chromium_profile"
+                    clear
+                    echo -e "${CLR_SUCCESS}Profile updated: $chosen_chromium_profile${CLR_RESET}"
+                    tui_pause
+                fi
+                ;;
+            *"Import Cookies & Logins"*)
+                if tui_pick_source_profile "$browser" 0 && [ -n "$chosen_source_profile" ]; then
+                    clear
+                    local target_prof="${profile:-$profiles/$slug}"
+                    import_firefox_session "$chosen_source_profile" "$target_prof" "$url"
+                    echo -e "${CLR_SUCCESS}Session imported successfully.${CLR_RESET}"
                     tui_pause
                 fi
                 ;;
@@ -765,13 +1132,26 @@ tui_manage_app() {
 tui_create() {
     local name url icon_src
     chosen_browser=""
+    chosen_source_profile=""
+    chosen_chromium_profile=""
     tui_pick_browser || return 0
+
+    if is_firefox "$chosen_browser"; then
+        tui_pick_source_profile "$chosen_browser" 1 || true
+    else
+        tui_pick_chromium_profile "$chosen_browser" 1 || true
+    fi
 
     clear
     echo ""
     echo -e "  ${CLR_PRIMARY}+ Create New Web App${CLR_RESET}"
     echo -e "  ${CLR_MUTED}────────────────────────────────────────────${CLR_RESET}"
     echo -e "  ${CLR_MUTED}Browser:${CLR_RESET} ${CLR_ACCENT}$chosen_browser${CLR_RESET}"
+    if [ -n "$chosen_source_profile" ]; then
+        echo -e "  ${CLR_MUTED}Import:${CLR_RESET}  ${CLR_SUCCESS}$(basename "$chosen_source_profile")${CLR_RESET}"
+    elif [ -n "$chosen_chromium_profile" ]; then
+        echo -e "  ${CLR_MUTED}Profile:${CLR_RESET} ${CLR_SUCCESS}$chosen_chromium_profile${CLR_RESET}"
+    fi
     echo ""
 
     while true; do
@@ -884,6 +1264,42 @@ interactive() {
         echo "Invalid number"
     done
     chosen_browser="${b_cmds[$((n - 1))]}"
+    chosen_source_profile=""
+    chosen_chromium_profile=""
+
+    # اختيار بروفايل لنقل الكوكيز وتسجيل الدخول منه (لـ Firefox و Zen)
+    if is_firefox "$chosen_browser"; then
+        find_firefox_profiles "$chosen_browser"
+        if [ ${#p_names[@]} -gt 0 ]; then
+            echo -e "\n Import cookies & logins from an existing profile?"
+            echo "  0) None (fresh profile)"
+            for i in "${!p_names[@]}"; do
+                echo "  $((i + 1))) ${p_names[$i]} ($(basename "${p_paths[$i]}"))"
+            done
+            echo -e "Profile number (Enter for 0):"
+            read -er n
+            n=$(trim "$n")
+            if [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] && [ "$n" -le ${#p_names[@]} ]; then
+                chosen_source_profile="${p_paths[$((n - 1))]}"
+            fi
+        fi
+    else
+        # اختيار بروفايل لمتصفحات Chromium إذا وجد أكثر من بروفايل
+        find_chromium_profiles "$chosen_browser"
+        if [ ${#c_dirs[@]} -gt 1 ]; then
+            echo -e "\n Choose a browser profile:"
+            for i in "${!c_dirs[@]}"; do
+                echo "  $((i + 1))) ${c_names[$i]} (${c_dirs[$i]})"
+            done
+            echo -e "Profile number (Enter for 1):"
+            read -er n
+            n=$(trim "$n")
+            [ -z "$n" ] && n=1
+            if [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] && [ "$n" -le ${#c_dirs[@]} ]; then
+                chosen_chromium_profile="${c_dirs[$((n - 1))]}"
+            fi
+        fi
+    fi
 
     # الاسم
     while true; do
