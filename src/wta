@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-VERSION="2.0.3"
+VERSION="2.1.0"
 apps="$HOME/.local/share/applications"
 icons="$HOME/.local/share/icons/wta"
 profiles="$HOME/.local/share/wta/profiles"
@@ -1316,7 +1316,7 @@ tui_main() {
         )
 
         choice=$(printf '%s\n' "${options[@]}" | tui_fzf \
-            --border-label=" WTA v$VERSION " \
+            --border-label=" WTA " \
             --prompt="  " \
             --header="Arrows to navigate • Type to filter • Esc to exit") || { clear; exit 0; }
 
