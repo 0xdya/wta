@@ -2,6 +2,23 @@
 
 سكربت bash بسيط يحوّل أي موقع ويب إلى تطبيق مستقل على سطح مكتب لينكس، مع أيقونة قابلة للتخصيص تظهر في قائمة التطبيقات.
 
+## التثبيت
+
+### التثبيت السريع (أمر واحد)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/0xdya/wta/main/install.sh | bash
+```
+
+### التثبيت اليدوي
+
+```bash
+git clone https://github.com/0xdya/wta.git
+cd wta
+chmod +x install.sh
+./install.sh
+```
+
 ## المتطلبات
 
 - curl
@@ -14,27 +31,20 @@
 
 **Arch**
 ```bash
-sudo pacman -S curl imagemagick chromium
+sudo pacman -S curl imagemagick fzf chromium
 ```
 
 **Fedora**
 ```bash
-sudo dnf install curl ImageMagick chromium
+sudo dnf install curl ImageMagick fzf chromium
 ```
 
 **Debian / Ubuntu**
 ```bash
-sudo apt install curl imagemagick chromium
+sudo apt install curl imagemagick fzf chromium
 ```
 
-## التثبيت
-
-```bash
-git clone https://github.com/0xdya/wta.git
-cd wta
-chmod +x install.sh
-./install.sh
-```
+> يمكنك استبدال `chromium` بأي متصفح مدعوم آخر مثل `brave` أو `firefox` أو `zen-browser`.
 
 ## الاستخدام
 
