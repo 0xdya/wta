@@ -80,6 +80,14 @@ else
 fi
 chmod +x "$HOME/.local/bin/wta"
 
+# تثبيت أيقونة تطبيق WTA
+mkdir -p "$HOME/.local/share/icons/wta"
+if [ -n "$dir" ] && [ -f "$dir/img/wta.svg" ]; then
+    cp -f "$dir/img/wta.svg" "$HOME/.local/share/icons/wta/wta.svg"
+elif command -v curl >/dev/null 2>&1; then
+    curl -fsSL --max-time 15 "$repo/img/wta.svg" -o "$HOME/.local/share/icons/wta/wta.svg" 2>/dev/null || true
+fi
+
 # إضافة المجلد إلى PATH إن لم يكن فيه
 reload=0
 case ":$PATH:" in
@@ -103,6 +111,7 @@ esac
 
 echo "Installed successfully"
 echo "Usage: wta            (interactive TUI)"
+echo "       wta -d         (add/remove WTA app in launcher)"
 echo "       wta name url [icon]"
 
 # فتح صدفة جديدة ليعمل الأمر في نفس النافذة

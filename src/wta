@@ -34,6 +34,7 @@ usage() {
     echo "To show list: wta -l"
     echo "To edit:      wta -e name"
     echo "To remove:    wta -r name"
+    echo "To toggle launcher app: wta -d"
     echo "To update:    wta -u"
     echo ""
     echo "Browser: uses your default browser if supported (Chromium or Firefox-based)."
@@ -704,6 +705,126 @@ create_app() {
     echo "App created"
 }
 
+# تجهيز أيقونة تطبيق WTA نفسه
+install_wta_icon() {
+    local dst="$icons/wta.svg"
+    local repo="${WTA_REPO:-https://raw.githubusercontent.com/0xdya/wta/main}"
+    local self_dir local_svg
+
+    mkdir -p "$icons"
+    [ -f "$dst" ] && return 0
+
+    self_dir=$(dirname "$(realpath "$0" 2>/dev/null || echo "$0")")
+    local_svg="$self_dir/../img/wta.svg"
+    if [ -f "$local_svg" ]; then
+        cp -f "$local_svg" "$dst" && return 0
+    fi
+
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --max-time 10 "$repo/img/wta.svg" -o "$dst" 2>/dev/null && [ -s "$dst" ] && return 0
+        rm -f "$dst"
+    fi
+
+    # أيقونة SVG مدمجة كنسخة احتياطية في حال عدم توفر الاتصال
+    cat > "$dst" <<'EOF'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#1b2228"/><stop offset="100%" stop-color="#101418"/></linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#9ad7e5"/><stop offset="100%" stop-color="#c4b5fd"/></linearGradient>
+  </defs>
+  <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#bg)"/>
+  <path d="M 268 132 L 176 132 C 148 132 132 148 132 176 L 132 336 C 132 364 148 380 176 380 L 336 380 C 364 380 380 364 380 336 L 380 244" fill="none" stroke="#e2e8f0" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="228" cy="284" r="52" fill="none" stroke="#94a3b8" stroke-width="14"/>
+  <ellipse cx="228" cy="284" rx="24" ry="52" fill="none" stroke="#94a3b8" stroke-width="12"/>
+  <line x1="176" y1="284" x2="280" y2="284" stroke="#94a3b8" stroke-width="12"/>
+  <path d="M 294 218 L 376 136" fill="none" stroke="url(#accent)" stroke-width="24" stroke-linecap="round"/>
+  <path d="M 314 136 L 376 136 L 376 198" fill="none" stroke="url(#accent)" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
+EOF
+}
+
+# إنشاء اختصار تطبيق لـ WTA نفسه في قائمة التطبيقات
+install_wta_desktop() {
+    local desktop_file="$apps/wta.desktop"
+    local bin="$HOME/.local/bin/wta"
+    local exec_line term_flag="false" wm_class="wta" t
+
+    [ -x "$bin" ] || bin=$(realpath "$0" 2>/dev/null || command -v wta 2>/dev/null || echo "wta")
+
+    # اكتشاف الطرفية المتاحة مع ضبط class لظهور أيقونة WTA في شريط المهام
+    for t in "${TERMINAL:-}" kitty ghostty alacritty foot wezterm konsole gnome-terminal xfce4-terminal; do
+        [ -n "$t" ] || continue
+        command -v "$t" >/dev/null 2>&1 || continue
+        case "$(basename "$t")" in
+            kitty)          exec_line="$t --class wta --title WTA -e \"$bin\"" ;;
+            ghostty)        exec_line="$t --class=wta --title=WTA -e \"$bin\"" ;;
+            alacritty)      exec_line="$t --class wta --title WTA -e \"$bin\"" ;;
+            foot)           exec_line="$t --app-id=wta --title=WTA \"$bin\"" ;;
+            wezterm)        exec_line="$t start --class wta -- \"$bin\"" ;;
+            konsole)        exec_line="$t -e \"$bin\""; wm_class="" ;;
+            gnome-terminal) exec_line="$t -- \"$bin\""; wm_class="" ;;
+            xfce4-terminal) exec_line="$t -e \"$bin\""; wm_class="" ;;
+            *)              exec_line="$t -e \"$bin\""; wm_class="" ;;
+        esac
+        break
+    done
+
+    if [ -z "$exec_line" ]; then
+        exec_line="\"$bin\""
+        term_flag="true"
+        wm_class=""
+    fi
+
+    install_wta_icon
+    mkdir -p "$apps"
+
+    {
+        echo "[Desktop Entry]"
+        echo "Type=Application"
+        echo "Name=WTA"
+        echo "Comment=Website To App"
+        echo "Exec=$exec_line"
+        echo "Icon=$icons/wta.svg"
+        [ -n "$wm_class" ] && echo "StartupWMClass=$wm_class"
+        echo "Terminal=$term_flag"
+        echo "Categories=Utility;"
+    } > "$desktop_file"
+
+    command -v update-desktop-database >/dev/null && update-desktop-database "$apps"
+    echo "WTA added to app launcher ($desktop_file)"
+}
+
+# إزالة اختصار تطبيق WTA من قائمة التطبيقات
+remove_wta_desktop() {
+    local desktop_file="$apps/wta.desktop"
+    if [ -f "$desktop_file" ]; then
+        rm -f "$desktop_file"
+        command -v update-desktop-database >/dev/null && update-desktop-database "$apps"
+        echo "WTA removed from app launcher"
+    else
+        echo "WTA launcher app is not installed"
+    fi
+}
+
+# تبديل إضافة أو إزالة تطبيق WTA من قائمة التطبيقات
+toggle_wta_desktop() {
+    case "${1:-}" in
+        install|add)
+            install_wta_desktop
+            ;;
+        remove|rm)
+            remove_wta_desktop
+            ;;
+        *)
+            if [ -f "$apps/wta.desktop" ]; then
+                remove_wta_desktop
+            else
+                install_wta_desktop
+            fi
+            ;;
+    esac
+}
+
 update_app() {
     local repo="${WTA_REPO:-https://raw.githubusercontent.com/0xdya/wta/main}"
     local bin="$HOME/.local/bin/wta"
@@ -1181,11 +1302,15 @@ tui_main() {
     local choice options
 
     while true; do
+        local desktop_opt="⊞  Add WTA to App Launcher"
+        [ -f "$apps/wta.desktop" ] && desktop_opt="⊞  Remove WTA from App Launcher"
+
         options=(
             "+  Create New App"
             "≡  Browse & Manage Apps"
             "✎  Edit Existing App"
             "×  Remove App"
+            "$desktop_opt"
             "↻  Update WTA"
             "←  Exit"
         )
@@ -1219,6 +1344,16 @@ tui_main() {
                             ;;
                     esac
                 fi
+                ;;
+            *"Add WTA to App Launcher"*)
+                clear
+                install_wta_desktop
+                tui_pause
+                ;;
+            *"Remove WTA from App Launcher"*)
+                clear
+                remove_wta_desktop
+                tui_pause
                 ;;
             *"Update WTA"*)
                 clear
@@ -1372,6 +1507,10 @@ case "${1:-}" in
     -r|--remove)
         [ -z "$2" ] && usage
         remove_app "$2"
+        ;;
+    -d|--desktop)
+        toggle_wta_desktop "$2"
+        exit 0
         ;;
     -u|--update)
         update_app

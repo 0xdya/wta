@@ -93,6 +93,7 @@ WTA_BROWSER=zen-browser WTA_IMPORT_PROFILE=~/.zen/my-profile wta AppName URL [ic
 |---|---|
 | `wta -l` | عرض التطبيقات التي أنشأتها |
 | `wta -e youtube` | تعديل تطبيق محدد (الرابط، الاسم، الأيقونة، المتصفح، البروفايل) |
+| `wta -d` | إضافة أو إزالة اختصار تطبيق `WTA` نفسه في قائمة التطبيقات |
 | `wta -u` | تحديث الأداة |
 | `wta -r youtube` | حذف تطبيق محدد |
 
