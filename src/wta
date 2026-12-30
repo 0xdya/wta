@@ -2,9 +2,22 @@
 VERSION="2.0.3"
 apps="$HOME/.local/share/applications"
 icons="$HOME/.local/share/icons/wta"
+profiles="$HOME/.local/share/wta/profiles"
 
 # المتصفحات المبنية على Chromium (تدعم --app)
 chromium_based='chromium|chrome|brave|vivaldi|edge|opera|thorium|ungoogled|helium-browser'
+# المتصفحات المبنية على Firefox (تعمل ببروفايل مستقل و userChrome.css)
+firefox_based='firefox|zen-browser|zen-bin|librewolf|floorp|waterfox'
+
+# ألوان الواجهة (تعتمد على ألوان الطرفية الديناميكية لتتوافق مع الخلفية والثيم)
+CLR_PRIMARY="\033[1;32m"
+CLR_ACCENT="\033[1;34m"
+CLR_SUCCESS="\033[0;32m"
+CLR_WARN="\033[1;33m"
+CLR_DANGER="\033[1;31m"
+CLR_MUTED="\033[0;90m"
+CLR_TEXT="\033[1;37m"
+CLR_RESET="\033[0m"
 
 desktop_dirs=(
     "$HOME/.local/share/applications"
@@ -16,15 +29,25 @@ desktop_dirs=(
 )
 
 usage() {
-    echo "Usage: wta                  (interactive mode)"
+    echo "Usage: wta                  (interactive mode / TUI)"
     echo "       wta name url [icon]"
     echo "To show list: wta -l"
-    echo "To remove: wta -r name"
-    echo "To update: wta -u"
+    echo "To edit:      wta -e name"
+    echo "To remove:    wta -r name"
+    echo "To update:    wta -u"
     echo ""
-    echo "Browser: uses your default browser if it is Chromium-based."
+    echo "Browser: uses your default browser if supported (Chromium or Firefox-based)."
     echo "Override with: WTA_BROWSER=brave wta name url"
     exit "${1:-1}"
+}
+
+# التحقق من نوع المتصفح
+is_firefox() {
+    echo "$1" | grep -qiE "$firefox_based"
+}
+
+is_supported() {
+    echo "$1" | grep -qiE "$chromium_based|$firefox_based"
 }
 
 # اسم الملف
@@ -38,6 +61,14 @@ trim() {
     s="${s#"${s%%[![:space:]]*}"}"
     s="${s%"${s##*[![:space:]]}"}"
     echo "$s"
+}
+
+# إضافة https للرابط إن لم يكن موجودًا
+normalize_url() {
+    case "$1" in
+        http://*|https://*) echo "$1" ;;
+        *) echo "https://$1" ;;
+    esac
 }
 
 # تحويل الرابط النسبي إلى رابط كامل
@@ -57,6 +88,17 @@ get_href() {
         | sed -n "s/.*href=[\"']\([^\"']*\)[\"'].*/\1/p"
 }
 
+# اكتشاف أداة ImageMagick المتاحة
+detect_im() {
+    if command -v magick >/dev/null 2>&1; then
+        im_cmd=(magick)
+    elif command -v convert >/dev/null 2>&1; then
+        im_cmd=(convert)
+    else
+        im_cmd=()
+    fi
+}
+
 # تحميل الصورة وتحويلها إلى PNG
 try_icon() {
     # تنظيف المسار
@@ -71,11 +113,48 @@ try_icon() {
         curl -fsSL --max-time 10 -o "$tmp" "$src" 2>/dev/null || { rm -f "$tmp"; return 1; }
     fi
     "${im_cmd[@]}" "${tmp}[0]" -background none -resize 256x256 "$out" 2>/dev/null \
-      || "${im_cmd[@]}" -background none "svg:$tmp" -resize 256x256 "$out" 2>/dev/null
+      || "${im_cmd[@]}" -density 256 -background none "svg:$tmp" -resize 256x256 "$out" 2>/dev/null
     status=$?
     rm -f "$tmp"
     [ $status -ne 0 ] && rm -f "$out"
     return $status
+}
+
+# تجهيز الأيقونة من مسار أو رابط أو جلبها تلقائيًا
+resolve_icon() {
+    local url="$1" icon_src="$2" slug="$3"
+    local domain rel href found=0
+
+    origin=$(echo "$url" | sed -E 's|^(https?://[^/]*).*|\1|')
+    domain=${origin#*://}
+    domain=${domain%%:*}
+    domain=${domain#www.}
+
+    detect_im
+    mkdir -p "$icons"
+    out="$icons/$slug.png"
+
+    if [ ${#im_cmd[@]} -eq 0 ]; then
+        echo "ImageMagick not found, using the generic icon"
+    elif [ -n "$icon_src" ]; then
+        icon_src="${icon_src/#\~/$HOME}"
+        try_icon "$icon_src" && found=1
+    else
+        page=$(curl -fsSL --max-time 10 "$url" 2>/dev/null)
+        for rel in 'apple-touch-icon(-precomposed)?' '(shortcut )?icon'; do
+            href=$(get_href "$rel")
+            [ -n "$href" ] && try_icon "$(full_url "$href")" && found=1 && break
+        done
+        [ $found -eq 0 ] && try_icon "$origin/favicon.ico" && found=1
+        [ $found -eq 0 ] && try_icon "https://www.google.com/s2/favicons?domain=$domain&sz=128" && found=1
+    fi
+
+    if [ $found -eq 1 ]; then
+        resolved_icon="$out"
+    else
+        resolved_icon="web-browser"
+        [ ${#im_cmd[@]} -ne 0 ] && echo "No icon found, using the generic icon"
+    fi
 }
 
 # استخراج أمر التشغيل من سطر Exec وإزالة رموز مثل %U @...
@@ -83,7 +162,44 @@ clean_exec() {
     sed -E 's/ %[a-zA-Z]//g; s/ @@u?//g'
 }
 
-# البحث عن المتصفحات المبنية على Chromium المثبتة في النظام
+# قراءة بيانات التطبيق من ملف .desktop
+app_get_name() {
+    sed -n 's/^Name=//p' "$1" | head -n 1
+}
+
+app_get_url() {
+    local u
+    u=$(sed -n -E 's/^Exec=.*"--app=([^"]*)".*/\1/p; s/^Exec=.*--app="([^"]*)".*/\1/p; s/^Exec=.*--new-window "([^"]*)".*/\1/p' "$1" | head -n 1)
+    echo "${u//\%\%/%}"
+}
+
+app_get_icon() {
+    sed -n 's/^Icon=//p' "$1" | head -n 1
+}
+
+app_get_browser() {
+    sed -n 's/^Exec=//p' "$1" | head -n 1 | sed -E 's/ ("?--app=|--profile ).*$//'
+}
+
+app_get_profile() {
+    sed -n -E 's/^Exec=.*--profile "([^"]*)".*/\1/p' "$1" | head -n 1
+}
+
+# البحث عن ملف التطبيق بالاسم أو الـ slug
+find_app_file() {
+    local target="$1" slug file
+    slug=$(slugify "$target")
+    file="$apps/wta-$slug.desktop"
+
+    # البحث داخل الملفات في حالة الاسم بلغة عربية أو...
+    if [ -z "$slug" ] || [ ! -f "$file" ]; then
+        file=$(grep -lxF "Name=$target" "$apps"/wta-*.desktop 2>/dev/null | head -n 1)
+    fi
+
+    [ -n "$file" ] && [ -f "$file" ] && echo "$file"
+}
+
+# البحث عن المتصفحات المدعومة المثبتة في النظام
 find_browsers() {
     local dir f entry name cmd seen=""
     b_names=()
@@ -100,7 +216,7 @@ find_browsers() {
             echo "$entry" | grep -q '^Categories=.*WebBrowser' || continue
 
             cmd=$(echo "$entry" | sed -n 's/^Exec=//p' | head -n 1 | clean_exec)
-            echo "$cmd" | grep -qiE "$chromium_based" || continue
+            is_supported "$cmd" || continue
 
             name=$(echo "$entry" | sed -n 's/^Name=//p' | head -n 1)
             [ -z "$name" ] && continue
@@ -141,8 +257,8 @@ detect_browser() {
         for dir in "${desktop_dirs[@]}"; do
             if [ -f "$dir/$desktop_file" ]; then
                 cmd=$(sed -n 's/^Exec=//p' "$dir/$desktop_file" | head -n 1 | clean_exec)
-                # تحقق أنه مبني ع Chromium
-                if echo "$cmd" | grep -qiE "$chromium_based"; then
+                # تحقق أنه متصفح مدعوم
+                if is_supported "$cmd"; then
                     echo "$cmd"
                     return
                 fi
@@ -152,7 +268,8 @@ detect_browser() {
     fi
 
     for candidate in chromium chromium-browser google-chrome-stable google-chrome \
-                     brave brave-browser vivaldi microsoft-edge-stable; do
+                     brave brave-browser vivaldi microsoft-edge-stable helium-browser \
+                     zen-browser firefox librewolf floorp waterfox; do
         if command -v "$candidate" >/dev/null 2>&1; then
             echo "$candidate"
             return
@@ -160,6 +277,87 @@ detect_browser() {
     done
 
     echo "chromium"
+}
+
+# إعداد بروفايل مستقل لمتصفحات Firefox و Zen لإخفاء واجهة المتصفح
+setup_firefox_profile() {
+    local profile_dir="$1"
+    mkdir -p "$profile_dir/chrome"
+
+    cat > "$profile_dir/user.js" <<'EOF'
+user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.aboutwelcome.enabled", false);
+user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("browser.startup.page", 0);
+user_pref("browser.sessionstore.resume_from_crash", false);
+user_pref("zen.welcome-screen.seen", true);
+user_pref("zen.little-window.enabled", false);
+user_pref("zen.workspaces.continue-where-left-off", false);
+EOF
+
+    cat > "$profile_dir/chrome/userChrome.css" <<'EOF'
+#navigator-toolbox,
+#TabsToolbar,
+#nav-bar,
+#PersonalToolbar,
+#zen-appcontent-navbar-wrapper,
+#zen-sidebar-top-buttons,
+#zen-sidebar-splitter {
+    display: none !important;
+    visibility: collapse !important;
+}
+EOF
+}
+
+# كتابة ملف .desktop للتطبيق
+write_desktop_file() {
+    local file="$1" name="$2" url="$3" icon="$4" browser="$5" slug="$6" profile_dir="$7"
+
+    mkdir -p "$apps"
+    if is_firefox "$browser"; then
+        [ -z "$profile_dir" ] && profile_dir="$profiles/$slug"
+        # تجهيز البروفايل فقط إذا كان ضمن مجلد wta ولم يُنشأ بعد
+        case "$profile_dir" in
+            "$profiles"/*) [ -f "$profile_dir/chrome/userChrome.css" ] || setup_firefox_profile "$profile_dir" ;;
+        esac
+        cat > "$file" <<EOF
+[Desktop Entry]
+Type=Application
+Name=$name
+Exec=$browser --profile "$profile_dir" --name "wta-$slug" --class "wta-$slug" --no-remote --new-window "${url//%/%%}"
+Icon=$icon
+StartupWMClass=wta-$slug
+Terminal=false
+Categories=Network;
+EOF
+    else
+        cat > "$file" <<EOF
+[Desktop Entry]
+Type=Application
+Name=$name
+Exec=$browser "--app=${url//%/%%}" --ozone-platform-hint=auto
+Icon=$icon
+Terminal=false
+Categories=Network;
+EOF
+    fi
+
+    command -v update-desktop-database >/dev/null && update-desktop-database "$apps"
+}
+
+# تشغيل التطبيق في الخلفية
+launch_app_file() {
+    local file="$1"
+    if command -v gio >/dev/null 2>&1; then
+        nohup gio launch "$file" >/dev/null 2>&1 &
+    elif command -v gtk-launch >/dev/null 2>&1; then
+        nohup gtk-launch "$(basename "$file" .desktop)" >/dev/null 2>&1 &
+    else
+        local cmd
+        cmd=$(sed -n 's/^Exec=//p' "$file" | head -n 1)
+        nohup bash -c "$cmd" >/dev/null 2>&1 &
+    fi
 }
 
 # عرض قائمة التطبيقات
@@ -172,38 +370,46 @@ list_apps() {
         exit 0
     fi
     for f in "${files[@]}"; do
-        app_name=$(sed -n 's/^Name=//p' "$f")
-        app_url=$(sed -n 's/^Exec=.*--app="\([^"]*\)".*/\1/p' "$f")
-        app_url="${app_url//\%\%/%}"
+        app_name=$(app_get_name "$f")
+        app_url=$(app_get_url "$f")
         echo "- $app_name ($app_url)"
     done
     exit 0
 }
 
-# الحذف
-remove_app() {
-    local target="$1" slug file icon
+# الحذف (بمسار الملف مباشرة)
+remove_app_file() {
+    local file="$1" icon profile_dir file_slug
 
-    slug=$(slugify "$target")
-    file="$apps/wta-$slug.desktop"
+    icon=$(app_get_icon "$file")
+    profile_dir=$(app_get_profile "$file")
+    file_slug=$(basename "$file" .desktop)
+    file_slug="${file_slug#wta-}"
 
-    # البحث داخل الملفات في حالة الاسم بلغة عربية أو...
-    if [ -z "$slug" ] || [ ! -f "$file" ]; then
-        file=$(grep -lxF "Name=$target" "$apps"/wta-*.desktop 2>/dev/null | head -n 1)
-    fi
-
-    if [ -z "$file" ] || [ ! -f "$file" ]; then
-        echo "App not found"
-        exit 1
-    fi
-
-    # مسار الأيقونة يؤخذ من الملف نفسه
-    icon=$(sed -n 's/^Icon=//p' "$file" | head -n 1)
     rm -f "$file"
     case "$icon" in
         "$icons"/*) rm -f "$icon" ;;
     esac
+    # حذف بروفايل Firefox/Zen التلقائي فقط (لا نحذف أي بروفايل خارجي)
+    case "$profile_dir" in
+        "$profiles"/*) [ -d "$profile_dir" ] && rm -rf "$profile_dir" ;;
+    esac
+    [ -n "$file_slug" ] && [ -d "$profiles/$file_slug" ] && rm -rf "$profiles/$file_slug"
 
+    command -v update-desktop-database >/dev/null && update-desktop-database "$apps"
+}
+
+# الحذف
+remove_app() {
+    local file
+    file=$(find_app_file "$1")
+
+    if [ -z "$file" ]; then
+        echo "App not found"
+        exit 1
+    fi
+
+    remove_app_file "$file"
     echo "App removed"
     exit 0
 }
@@ -211,14 +417,9 @@ remove_app() {
 # إنشاء التطبيق
 create_app() {
     local name="$1" url="$2" icon_src="$3"
-    local domain slug rel href icon browser
+    local domain slug browser
 
-    # إضافة https إن لم يكن موجودًا
-    case "$url" in
-        http://*|https://*) ;;
-        *) url="https://$url" ;;
-    esac
-
+    url=$(normalize_url "$url")
     origin=$(echo "$url" | sed -E 's|^(https?://[^/]*).*|\1|')
     domain=${origin#*://}
     domain=${domain%%:*}
@@ -228,57 +429,12 @@ create_app() {
     slug=$(slugify "$name")
     [ -z "$slug" ] && slug=$(slugify "$domain")
 
-    # أداة تحويل الصور: ImageMagick 7 (magick) أو 6 (convert)
-    if command -v magick >/dev/null 2>&1; then
-        im_cmd=(magick)
-    elif command -v convert >/dev/null 2>&1; then
-        im_cmd=(convert)
-    else
-        im_cmd=()
-    fi
-
-    mkdir -p "$apps" "$icons"
-    out="$icons/$slug.png"
-    found=0
-
-    # الأيقونة
-    if [ ${#im_cmd[@]} -eq 0 ]; then
-        echo "ImageMagick not found, using the generic icon"
-    elif [ -n "$icon_src" ]; then
-        icon_src="${icon_src/#\~/$HOME}"
-        try_icon "$icon_src" && found=1
-    else
-        page=$(curl -fsSL --max-time 10 "$url" 2>/dev/null)
-        for rel in 'apple-touch-icon(-precomposed)?' '(shortcut )?icon'; do
-            href=$(get_href "$rel")
-            [ -n "$href" ] && try_icon "$(full_url "$href")" && found=1 && break
-        done
-        [ $found -eq 0 ] && try_icon "$origin/favicon.ico" && found=1
-        [ $found -eq 0 ] && try_icon "https://www.google.com/s2/favicons?domain=$domain&sz=128" && found=1
-    fi
-
-    if [ $found -eq 1 ]; then
-        icon="$out"
-    else
-        icon="web-browser"
-        [ ${#im_cmd[@]} -ne 0 ] && echo "No icon found, using the generic icon"
-    fi
+    resolve_icon "$url" "$icon_src" "$slug"
 
     browser=$(detect_browser)
     echo -e "\n Using browser: $browser"
 
-    # ملف التطبيق
-    cat > "$apps/wta-$slug.desktop" <<EOF
-[Desktop Entry]
-Type=Application
-Name=$name
-Exec=$browser --app="${url//%/%%}" --ozone-platform-hint=auto
-Icon=$icon
-Terminal=false
-Categories=Network;
-EOF
-
-    command -v update-desktop-database >/dev/null && update-desktop-database "$apps"
+    write_desktop_file "$apps/wta-$slug.desktop" "$name" "$url" "$resolved_icon" "$browser" "$slug" ""
 
     echo "App created"
 }
@@ -341,13 +497,369 @@ update_app() {
     exit 0
 }
 
-# الوضع التفاعلي
+# ==============================================================================
+# واجهة الطرفية التفاعلية (TUI عبر fzf)
+# ==============================================================================
+
+# عرض معاينة تفصيلية للتطبيق داخل fzf
+preview_app() {
+    local file="$1"
+    [ -f "$file" ] || return 0
+
+    local name url icon browser profile icon_info
+    name=$(app_get_name "$file")
+    url=$(app_get_url "$file")
+    icon=$(app_get_icon "$file")
+    browser=$(app_get_browser "$file")
+    profile=$(app_get_profile "$file")
+
+    if [ -f "$icon" ]; then
+        icon_info="$icon"
+        if command -v identify >/dev/null 2>&1; then
+            local dims
+            dims=$(identify -format '%wx%h' "$icon" 2>/dev/null)
+            [ -n "$dims" ] && icon_info="$icon ($dims)"
+        fi
+    else
+        icon_info="$icon"
+    fi
+
+    echo -e "${CLR_PRIMARY}  $name${CLR_RESET}"
+    echo -e "${CLR_MUTED}  ────────────────────────────────────────────${CLR_RESET}"
+    echo ""
+    echo -e "  ${CLR_MUTED}URL${CLR_RESET}       ${CLR_TEXT}$url${CLR_RESET}"
+    echo -e "  ${CLR_MUTED}Browser${CLR_RESET}   ${CLR_ACCENT}$browser${CLR_RESET}"
+    echo -e "  ${CLR_MUTED}Icon${CLR_RESET}      $icon_info"
+    if [ -n "$profile" ]; then
+        echo -e "  ${CLR_MUTED}Profile${CLR_RESET}   $profile"
+    fi
+    echo ""
+    echo -e "  ${CLR_MUTED}Desktop${CLR_RESET}   ${CLR_MUTED}$file${CLR_RESET}"
+}
+
+# استدعاء fzf بألوان الطرفية الديناميكية (تتغير تلقائيًا مع الثيم والخلفية)
+tui_fzf() {
+    fzf \
+        --layout=reverse \
+        --info=inline-right \
+        --pointer="❯" \
+        --marker="●" \
+        --border=rounded \
+        --border-label-pos=3 \
+        --margin=1,2 \
+        --padding=1,2 \
+        --color="16,bg:-1,fg:7,bg+:0,fg+:15:bold,hl:4,hl+:2:bold,border:2,label:2:bold,preview-border:0,separator:0,scrollbar:0,gutter:-1,pointer:4:bold,marker:2,prompt:2:bold,header:8,info:8,spinner:4" \
+        "$@"
+}
+
+tui_pause() {
+    echo ""
+    echo -e "${CLR_MUTED}Press [Enter] to continue...${CLR_RESET}"
+    read -r
+}
+
+# قراءة إدخال المستخدم مع حماية نص السؤال من المسح بـ Backspace
+tui_read() {
+    local color="$1" label="$2" __var="$3" prompt
+    prompt=$(printf '\001%b\002%s\001%b\002 ' "$color" "$label" "$CLR_RESET")
+    read -er -p "$prompt" "$__var"
+}
+
+# اختيار متصفح عبر fzf
+tui_pick_browser() {
+    local i list="" sel idx
+    find_browsers
+    if [ ${#b_names[@]} -eq 0 ]; then
+        echo -e "${CLR_DANGER}No supported browser found${CLR_RESET}"
+        tui_pause
+        return 1
+    fi
+
+    for i in "${!b_names[@]}"; do
+        list+="${i}"$'\t'"${b_names[$i]}  (${b_cmds[$i]})"$'\n'
+    done
+
+    sel=$(printf '%s' "$list" | tui_fzf \
+        --delimiter=$'\t' \
+        --with-nth=2 \
+        --border-label=" Select Browser " \
+        --prompt="  " \
+        --header="Choose a browser • Esc to go back") || return 1
+
+    idx="${sel%%$'\t'*}"
+    chosen_browser="${b_cmds[$idx]}"
+    return 0
+}
+
+# اختيار تطبيق من القائمة مع معاينة مباشرة
+tui_pick_app() {
+    local prompt_label="${1:-Select App}"
+    local files f name url list="" sel self
+    shopt -s nullglob
+    files=("$apps"/wta-*.desktop)
+
+    if [ ${#files[@]} -eq 0 ]; then
+        clear
+        echo -e "${CLR_WARN}No apps found yet.${CLR_RESET}"
+        tui_pause
+        return 1
+    fi
+
+    self=$(realpath "$0" 2>/dev/null || command -v "$0" 2>/dev/null || echo "$0")
+
+    for f in "${files[@]}"; do
+        name=$(app_get_name "$f")
+        url=$(app_get_url "$f")
+        list+="${name}  (${url})"$'\t'"${f}"$'\n'
+    done
+
+    sel=$(printf '%s' "$list" | tui_fzf \
+        --delimiter=$'\t' \
+        --with-nth=1 \
+        --border-label=" $prompt_label " \
+        --preview="'$self' --_preview {2}" \
+        --preview-window="right:55%:wrap:border-rounded" \
+        --prompt="  " \
+        --header="Arrows to navigate • Type to filter • Esc to go back") || return 1
+
+    picked_app_file="${sel#*$'\t'}"
+    return 0
+}
+
+# قائمة تعديل وإدارة تطبيق محدد
+tui_manage_app() {
+    local file="$1"
+    local slug name url icon browser profile choice new_val
+
+    while [ -f "$file" ]; do
+        slug=$(basename "$file" .desktop)
+        slug="${slug#wta-}"
+        name=$(app_get_name "$file")
+        url=$(app_get_url "$file")
+        icon=$(app_get_icon "$file")
+        browser=$(app_get_browser "$file")
+        profile=$(app_get_profile "$file")
+
+        local opts=(
+            "▶  Launch App"
+            "✎  Edit URL"
+            "✎  Edit Name"
+            "◈  Edit Icon (path / URL / auto)"
+            "⇄  Change Browser"
+        )
+        if is_firefox "$browser"; then
+            opts+=("⊞  Edit Profile Path")
+        fi
+        opts+=(
+            "≡  Open .desktop File"
+            "×  Remove App"
+            "←  Back"
+        )
+
+        choice=$(printf '%s\n' "${opts[@]}" | tui_fzf \
+            --border-label=" $name " \
+            --prompt="  " \
+            --header="$url  •  $browser") || return 0
+
+        case "$choice" in
+            *"Launch App"*)
+                launch_app_file "$file"
+                clear
+                echo -e "${CLR_SUCCESS}Launched: $name${CLR_RESET}"
+                sleep 1
+                ;;
+            *"Edit URL"*)
+                clear
+                echo -e "${CLR_PRIMARY}Current URL:${CLR_RESET} $url"
+                tui_read "$CLR_ACCENT" "New URL (Enter to cancel):" new_val
+                new_val=$(trim "$new_val")
+                if [ -n "$new_val" ]; then
+                    new_val=$(normalize_url "$new_val")
+                    write_desktop_file "$file" "$name" "$new_val" "$icon" "$browser" "$slug" "$profile"
+                    echo -e "${CLR_SUCCESS}URL updated.${CLR_RESET}"
+                    tui_pause
+                fi
+                ;;
+            *"Edit Name"*)
+                clear
+                echo -e "${CLR_PRIMARY}Current Name:${CLR_RESET} $name"
+                tui_read "$CLR_ACCENT" "New Name (Enter to cancel):" new_val
+                new_val=$(trim "$new_val")
+                if [ -n "$new_val" ]; then
+                    write_desktop_file "$file" "$new_val" "$url" "$icon" "$browser" "$slug" "$profile"
+                    echo -e "${CLR_SUCCESS}Name updated.${CLR_RESET}"
+                    tui_pause
+                fi
+                ;;
+            *"Edit Icon"*)
+                clear
+                echo -e "${CLR_PRIMARY}Current Icon:${CLR_RESET} $icon"
+                echo -e "${CLR_MUTED}Enter a local file path, image URL, or 'auto' to fetch automatically.${CLR_RESET}"
+                tui_read "$CLR_ACCENT" "New Icon (Enter to cancel):" new_val
+                new_val=$(trim "$new_val")
+                if [ -n "$new_val" ]; then
+                    if [ "$new_val" = "auto" ]; then
+                        resolve_icon "$url" "" "$slug"
+                    else
+                        resolve_icon "$url" "$new_val" "$slug"
+                    fi
+                    write_desktop_file "$file" "$name" "$url" "$resolved_icon" "$browser" "$slug" "$profile"
+                    echo -e "${CLR_SUCCESS}Icon updated: $resolved_icon${CLR_RESET}"
+                    tui_pause
+                fi
+                ;;
+            *"Change Browser"*)
+                if tui_pick_browser; then
+                    local next_profile=""
+                    is_firefox "$chosen_browser" && next_profile="${profile:-$profiles/$slug}"
+                    write_desktop_file "$file" "$name" "$url" "$icon" "$chosen_browser" "$slug" "$next_profile"
+                    clear
+                    echo -e "${CLR_SUCCESS}Browser updated: $chosen_browser${CLR_RESET}"
+                    tui_pause
+                fi
+                ;;
+            *"Edit Profile Path"*)
+                clear
+                echo -e "${CLR_PRIMARY}Current Profile:${CLR_RESET} $profile"
+                echo -e "${CLR_MUTED}Enter a custom directory path, or 'default' for isolated WTA profile.${CLR_RESET}"
+                tui_read "$CLR_ACCENT" "New Profile Path (Enter to cancel):" new_val
+                new_val=$(trim "$new_val")
+                if [ -n "$new_val" ]; then
+                    if [ "$new_val" = "default" ]; then
+                        new_val="$profiles/$slug"
+                    else
+                        new_val="${new_val/#\~/$HOME}"
+                    fi
+                    write_desktop_file "$file" "$name" "$url" "$icon" "$browser" "$slug" "$new_val"
+                    echo -e "${CLR_SUCCESS}Profile path updated: $new_val${CLR_RESET}"
+                    tui_pause
+                fi
+                ;;
+            *"Open .desktop File"*)
+                local ed="${EDITOR:-nano}"
+                command -v "$ed" >/dev/null 2>&1 || ed="vi"
+                "$ed" "$file"
+                command -v update-desktop-database >/dev/null && update-desktop-database "$apps"
+                ;;
+            *"Remove App"*)
+                clear
+                echo -e -n "${CLR_DANGER}Remove '$name'? [y/N]:${CLR_RESET} "
+                read -r new_val
+                case "$new_val" in
+                    y|Y|yes|YES)
+                        remove_app_file "$file"
+                        echo -e "${CLR_SUCCESS}App removed.${CLR_RESET}"
+                        tui_pause
+                        return 0
+                        ;;
+                esac
+                ;;
+            *"Back"*|"")
+                return 0
+                ;;
+        esac
+    done
+}
+
+# إنشاء تطبيق جديد عبر الواجهة
+tui_create() {
+    local name url icon_src
+    chosen_browser=""
+    tui_pick_browser || return 0
+
+    clear
+    echo ""
+    echo -e "  ${CLR_PRIMARY}+ Create New Web App${CLR_RESET}"
+    echo -e "  ${CLR_MUTED}────────────────────────────────────────────${CLR_RESET}"
+    echo -e "  ${CLR_MUTED}Browser:${CLR_RESET} ${CLR_ACCENT}$chosen_browser${CLR_RESET}"
+    echo ""
+
+    while true; do
+        tui_read "$CLR_PRIMARY" "App name:" name
+        name=$(trim "$name")
+        [ -n "$name" ] && break
+        echo -e "${CLR_WARN}Name cannot be empty${CLR_RESET}"
+    done
+
+    while true; do
+        tui_read "$CLR_PRIMARY" "URL:" url
+        url=$(trim "$url")
+        [ -n "$url" ] && break
+        echo -e "${CLR_WARN}URL cannot be empty${CLR_RESET}"
+    done
+
+    tui_read "$CLR_PRIMARY" "Icon (path or URL, Enter for auto):" icon_src
+    icon_src=$(trim "$icon_src")
+
+    echo ""
+    create_app "$name" "$url" "$icon_src"
+    tui_pause
+}
+
+# القائمة الرئيسية للواجهة التفاعلية
+tui_main() {
+    local choice options
+
+    while true; do
+        options=(
+            "+  Create New App"
+            "≡  Browse & Manage Apps"
+            "✎  Edit Existing App"
+            "×  Remove App"
+            "↻  Update WTA"
+            "←  Exit"
+        )
+
+        choice=$(printf '%s\n' "${options[@]}" | tui_fzf \
+            --border-label=" WTA v$VERSION " \
+            --prompt="  " \
+            --header="Arrows to navigate • Type to filter • Esc to exit") || { clear; exit 0; }
+
+        case "$choice" in
+            *"Create New App"*)
+                tui_create
+                ;;
+            *"Browse & Manage"*|*"Edit Existing App"*)
+                while tui_pick_app "Select App"; do
+                    tui_manage_app "$picked_app_file"
+                done
+                ;;
+            *"Remove App"*)
+                if tui_pick_app "Remove App"; then
+                    local rname ans
+                    rname=$(app_get_name "$picked_app_file")
+                    clear
+                    echo -e -n "${CLR_DANGER}Remove '$rname'? [y/N]:${CLR_RESET} "
+                    read -r ans
+                    case "$ans" in
+                        y|Y|yes|YES)
+                            remove_app_file "$picked_app_file"
+                            echo -e "${CLR_SUCCESS}App removed.${CLR_RESET}"
+                            tui_pause
+                            ;;
+                    esac
+                fi
+                ;;
+            *"Update WTA"*)
+                clear
+                (update_app)
+                tui_pause
+                ;;
+            *"Exit"*|"")
+                clear
+                exit 0
+                ;;
+        esac
+    done
+}
+
+# الوضع التفاعلي النصي (في حال عدم توفر fzf)
 interactive() {
     local n i name url icon_src
 
     find_browsers
     if [ ${#b_names[@]} -eq 0 ]; then
-        echo "No Chromium-based browser found"
+        echo "No supported browser found"
         exit 1
     fi
 
@@ -399,15 +911,47 @@ interactive() {
     create_app "$name" "$url" "$icon_src"
 }
 
+# تعديل تطبيق مباشرة عبر سطر الأوامر
+edit_app_cli() {
+    local file
+    file=$(find_app_file "$1")
+    if [ -z "$file" ]; then
+        echo "App not found"
+        exit 1
+    fi
+
+    if command -v fzf >/dev/null 2>&1; then
+        tui_manage_app "$file"
+    else
+        local ed="${EDITOR:-nano}"
+        command -v "$ed" >/dev/null 2>&1 || ed="vi"
+        "$ed" "$file"
+        command -v update-desktop-database >/dev/null && update-desktop-database "$apps"
+    fi
+    exit 0
+}
+
 case "${1:-}" in
     "")
-        interactive
+        if command -v fzf >/dev/null 2>&1; then
+            tui_main
+        else
+            interactive
+        fi
+        ;;
+    --_preview)
+        preview_app "$2"
+        exit 0
         ;;
     -h|--help)
         usage 0
         ;;
     -l|--list)
         list_apps
+        ;;
+    -e|--edit)
+        [ -z "$2" ] && usage
+        edit_app_cli "$2"
         ;;
     -r|--remove)
         [ -z "$2" ] && usage

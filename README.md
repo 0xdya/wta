@@ -2,30 +2,15 @@
 
 سكربت bash بسيط يحوّل أي موقع ويب إلى تطبيق مستقل على سطح مكتب لينكس، مع أيقونة قابلة للتخصيص تظهر في قائمة التطبيقات.
 
-## المتطلبات
-
-- curl
-- ImageMagick
-- Chromium أو أي متصفح مبني عليه مثل Brave, Vivaldi ... `المهم يدعم --app`
-
-### تثبيت المتطلبات
-
-**Arch**
-```bash
-sudo pacman -S curl imagemagick chromium
-```
-
-**Fedora**
-```bash
-sudo dnf install curl ImageMagick chromium
-```
-
-**Debian / Ubuntu**
-```bash
-sudo apt install curl imagemagick chromium
-```
-
 ## التثبيت
+
+### التثبيت السريع (أمر واحد)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/0xdya/wta/main/install.sh | bash
+```
+
+### التثبيت اليدوي
 
 ```bash
 git clone https://github.com/0xdya/wta.git
@@ -33,6 +18,33 @@ cd wta
 chmod +x install.sh
 ./install.sh
 ```
+
+## المتطلبات
+
+- curl
+- ImageMagick
+- fzf *(اختياري — لتشغيل الواجهة التفاعلية الكاملة في الطرفية)*
+- Chromium أو أي متصفح مبني عليه مثل Brave, Vivaldi, Helium ... `يدعم --app`
+- Firefox أو أي متصفح مبني عليه مثل Zen Browser, LibreWolf, Floorp ... `يعمل ببروفايل مستقل و userChrome.css`
+
+### تثبيت المتطلبات
+
+**Arch**
+```bash
+sudo pacman -S curl imagemagick fzf chromium
+```
+
+**Fedora**
+```bash
+sudo dnf install curl ImageMagick fzf chromium
+```
+
+**Debian / Ubuntu**
+```bash
+sudo apt install curl imagemagick fzf chromium
+```
+
+> يمكنك استبدال `chromium` بأي متصفح مدعوم آخر مثل `brave` أو `firefox` أو `zen-browser`.
 
 ## الاستخدام
 
@@ -68,6 +80,7 @@ WTA_BROWSER=brave wta AppName URL [icon]
 | الأمر | الوظيفة |
 |---|---|
 | `wta -l` | عرض التطبيقات التي أنشأتها |
+| `wta -e youtube` | تعديل تطبيق محدد (الرابط، الاسم، الأيقونة، المتصفح، البروفايل) |
 | `wta -u` | تحديث الأداة |
 | `wta -r youtube` | حذف تطبيق محدد |
 
