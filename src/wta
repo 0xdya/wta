@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-VERSION="2.1.2"
+VERSION="2.1.3"
 apps="$HOME/.local/share/applications"
 icons="$HOME/.local/share/icons/wta"
 profiles="$HOME/.local/share/wta/profiles"
@@ -293,6 +293,8 @@ user_pref("browser.aboutwelcome.enabled", false);
 user_pref("browser.startup.homepage_override.mstone", "ignore");
 user_pref("browser.startup.page", 0);
 user_pref("browser.sessionstore.resume_from_crash", false);
+user_pref("extensions.autoDisableScopes", 0);
+user_pref("extensions.enabledScopes", 15);
 user_pref("zen.welcome-screen.seen", true);
 user_pref("zen.little-window.enabled", false);
 user_pref("zen.workspaces.continue-where-left-off", false);
@@ -521,6 +523,191 @@ import_firefox_session() {
         echo "Imported from $(basename "$src"): ${copied[*]}"
     else
         echo "No session files found in: $src"
+    fi
+
+    # نقل الإضافات (مثل uBlock Origin) تلقائيًا عند استيراد الجلسة
+    import_firefox_extensions "$src" "$dst"
+}
+
+# تفعيل التحميل التلقائي للإضافات داخل بروفايل Firefox / Zen
+ensure_firefox_extensions_enabled() {
+    local dst="$1"
+    mkdir -p "$dst"
+    touch "$dst/user.js"
+    grep -q 'extensions\.autoDisableScopes' "$dst/user.js" 2>/dev/null \
+        || echo 'user_pref("extensions.autoDisableScopes", 0);' >> "$dst/user.js"
+    grep -q 'extensions\.enabledScopes' "$dst/user.js" 2>/dev/null \
+        || echo 'user_pref("extensions.enabledScopes", 15);' >> "$dst/user.js"
+}
+
+# قراءة قائمة الإضافات (.xpi) وأسمائها من بروفايل Firefox / Zen
+find_firefox_extensions() {
+    local src="$1" xpi fname ext_id ename
+    e_names=()
+    e_files=()
+
+    [ -d "$src/extensions" ] || return 1
+
+    # قراءة الأسماء الحقيقية من extensions.json إن توفر python3
+    if [ -f "$src/extensions.json" ] && command -v python3 >/dev/null 2>&1; then
+        while IFS=$'\t' read -r fname ename; do
+            [ -n "$fname" ] && [ -f "$src/extensions/$fname" ] || continue
+            e_files+=("$src/extensions/$fname")
+            e_names+=("${ename:-${fname%.xpi}}")
+        done < <(python3 - "$src/extensions.json" "$src/extensions" <<'PY' 2>/dev/null
+import json, os, sys
+ext_json, ext_dir = sys.argv[1], sys.argv[2]
+names = {}
+try:
+    data = json.load(open(ext_json, encoding="utf-8"))
+    for a in data.get("addons", []):
+        aid = a.get("id", "")
+        loc = a.get("defaultLocale") or {}
+        name = (loc.get("name") or aid).replace("\t", " ").replace("\n", " ")
+        if aid:
+            names[aid] = name
+except Exception:
+    pass
+for f in sorted(os.listdir(ext_dir)):
+    if not f.endswith(".xpi"):
+        continue
+    aid = f[:-4]
+    print(f"{f}\t{names.get(aid, aid)}")
+PY
+        )
+        [ ${#e_files[@]} -gt 0 ] && return 0
+    fi
+
+    # fallback: قراءة ملفات .xpi مباشرة بدون python3
+    shopt -s nullglob
+    for xpi in "$src/extensions"/*.xpi; do
+        [ -f "$xpi" ] || continue
+        fname=$(basename "$xpi")
+        ext_id="${fname%.xpi}"
+        e_files+=("$xpi")
+        e_names+=("$ext_id")
+    done
+    [ ${#e_files[@]} -gt 0 ]
+}
+
+# نسخ الإضافات (.xpi) وإعداداتها إلى بروفايل التطبيق وتفعيلها تلقائيًا
+import_firefox_extensions() {
+    local src="$1" dst="$2"
+    shift 2
+    local files=("$@") xpi fname ext_id count=0 imported_ids=()
+
+    src="${src/#\~/$HOME}"
+    [ -d "$src/extensions" ] || return 0
+    if [ "$(realpath "$src" 2>/dev/null)" = "$(realpath "$dst" 2>/dev/null)" ]; then
+        return 0
+    fi
+
+    if [ ${#files[@]} -eq 0 ]; then
+        shopt -s nullglob
+        files=("$src/extensions"/*.xpi)
+    fi
+    [ ${#files[@]} -gt 0 ] || return 0
+
+    mkdir -p "$dst/extensions"
+    ensure_firefox_extensions_enabled "$dst"
+
+    for xpi in "${files[@]}"; do
+        [ -f "$xpi" ] || continue
+        fname=$(basename "$xpi")
+        ext_id="${fname%.xpi}"
+        cp -f "$xpi" "$dst/extensions/$fname" && count=$((count + 1)) && imported_ids+=("$ext_id")
+        if [ -d "$src/browser-extension-data/$ext_id" ]; then
+            mkdir -p "$dst/browser-extension-data"
+            rm -rf "$dst/browser-extension-data/$ext_id"
+            cp -a "$src/browser-extension-data/$ext_id" "$dst/browser-extension-data/"
+        fi
+    done
+
+    # نقل إعدادات الإضافات الحديثة (IndexedDB / moz-extension+++UUID) ودمج خريطة الـ UUIDs
+    if [ ${#imported_ids[@]} -gt 0 ] && [ -f "$src/prefs.js" ] && command -v python3 >/dev/null 2>&1; then
+        [ -f "$dst/storage.sqlite" ] || copy_sqlite "$src/storage.sqlite" "$dst/storage.sqlite"
+        python3 - "$src" "$dst" "${imported_ids[@]}" <<'PY' 2>/dev/null
+import json, os, re, shutil, sys
+
+src, dst = sys.argv[1], sys.argv[2]
+ids = set(sys.argv[3:])
+pref_re = re.compile(r'user_pref\("extensions\.webextensions\.uuids",\s*"((?:\\.|[^"\\])*)"\);')
+
+def read_uuids(path):
+    if not os.path.isfile(path):
+        return {}
+    text = open(path, encoding="utf-8", errors="ignore").read()
+    m = pref_re.search(text)
+    if not m:
+        return {}
+    try:
+        raw = json.loads(f'"{m.group(1)}"')
+        return json.loads(raw)
+    except Exception:
+        return {}
+
+src_uuids = read_uuids(os.path.join(src, "prefs.js"))
+dst_uuids = {}
+dst_uuids.update(read_uuids(os.path.join(dst, "prefs.js")))
+dst_uuids.update(read_uuids(os.path.join(dst, "user.js")))
+
+src_st = os.path.join(src, "storage", "default")
+dst_st = os.path.join(dst, "storage", "default")
+changed = False
+
+for aid in ids:
+    u = src_uuids.get(aid)
+    if not u:
+        continue
+    dst_uuids[aid] = u
+    changed = True
+    if os.path.isdir(src_st):
+        prefix = f"moz-extension+++{u}"
+        for entry in os.listdir(src_st):
+            if entry == prefix or entry.startswith(prefix + "^"):
+                os.makedirs(dst_st, exist_ok=True)
+                s_path = os.path.join(src_st, entry)
+                d_path = os.path.join(dst_st, entry)
+                if os.path.isdir(s_path):
+                    shutil.rmtree(d_path, ignore_errors=True)
+                    shutil.copytree(s_path, d_path)
+
+if changed:
+    user_js = os.path.join(dst, "user.js")
+    text = open(user_js, encoding="utf-8", errors="ignore").read() if os.path.isfile(user_js) else ""
+    text = pref_re.sub("", text).rstrip()
+    encoded = json.dumps(json.dumps(dst_uuids, separators=(",", ":")))
+    line = f'user_pref("extensions.webextensions.uuids", {encoded});'
+    with open(user_js, "w", encoding="utf-8") as f:
+        f.write((text + "\n" if text else "") + line + "\n")
+PY
+    fi
+
+    # إزالة ذاكرة الإضافات المؤقتة ليتم تفعيل الإضافات الجديدة فور التشغيل القادم
+    rm -f "$dst/addonStartup.json.lz4"
+
+    if [ $count -gt 0 ]; then
+        echo "Imported extensions: $count (with settings, active on next launch)"
+    fi
+}
+
+# حذف إضافات محددة من بروفايل التطبيق
+remove_firefox_extensions() {
+    local dst="$1"
+    shift
+    local files=("$@") xpi fname ext_id count=0
+
+    for xpi in "${files[@]}"; do
+        [ -f "$xpi" ] || continue
+        fname=$(basename "$xpi")
+        ext_id="${fname%.xpi}"
+        rm -f "$xpi" && count=$((count + 1))
+        [ -d "$dst/browser-extension-data/$ext_id" ] && rm -rf "$dst/browser-extension-data/$ext_id"
+    done
+
+    rm -f "$dst/addonStartup.json.lz4"
+    if [ $count -gt 0 ]; then
+        echo "Removed extensions: $count"
     fi
 }
 
@@ -1025,6 +1212,12 @@ preview_app() {
     echo -e "  ${CLR_MUTED}Icon${CLR_RESET}      $icon_info"
     if [ -n "$profile" ]; then
         echo -e "  ${CLR_MUTED}Profile${CLR_RESET}   $profile"
+        if [ -d "$profile/extensions" ]; then
+            local xpis=()
+            shopt -s nullglob
+            xpis=("$profile/extensions"/*.xpi)
+            [ ${#xpis[@]} -gt 0 ] && echo -e "  ${CLR_MUTED}Add-ons${CLR_RESET}   ${CLR_SUCCESS}${#xpis[@]} installed${CLR_RESET}"
+        fi
     fi
     echo ""
     echo -e "  ${CLR_MUTED}Desktop${CLR_RESET}   ${CLR_MUTED}$file${CLR_RESET}"
@@ -1032,16 +1225,23 @@ preview_app() {
 
 # استدعاء fzf بألوان الطرفية الديناميكية (تتغير تلقائيًا مع الثيم والخلفية)
 tui_fzf() {
+    local extra=()
+    fzf --help 2>&1 | grep -q -- '--highlight-line' && extra+=(--highlight-line)
+
     fzf \
         --layout=reverse \
+        --cycle \
         --info=inline-right \
-        --pointer="❯" \
-        --marker="●" \
+        --pointer="▌" \
+        --marker="✓ " \
+        --separator="─" \
+        --scrollbar="│" \
         --border=rounded \
         --border-label-pos=3 \
         --margin=1,2 \
         --padding=1,2 \
-        --color="16,bg:-1,fg:7,bg+:0,fg+:15:bold,hl:4,hl+:2:bold,border:2,label:2:bold,preview-border:0,separator:0,scrollbar:0,gutter:-1,pointer:4:bold,marker:2,prompt:2:bold,header:8,info:8,spinner:4" \
+        --color="16,bg:-1,fg:7,bg+:0,fg+:15:bold,hl:4,hl+:2:bold,border:2,label:2:bold,preview-border:0,separator:0,scrollbar:0,gutter:-1,pointer:2:bold,marker:2:bold,prompt:2:bold,header:8,info:8,spinner:4" \
+        "${extra[@]}" \
         "$@"
 }
 
@@ -1076,8 +1276,7 @@ tui_pick_browser() {
         --delimiter=$'\t' \
         --with-nth=2 \
         --border-label=" Select Browser " \
-        --prompt="  " \
-        --header="Choose a browser • Esc to go back") || return 1
+        --prompt=" ❯ ") || return 1
 
     idx="${sel%%$'\t'*}"
     chosen_browser="${b_cmds[$idx]}"
@@ -1111,13 +1310,97 @@ tui_pick_source_profile() {
         --delimiter=$'\t' \
         --with-nth=2 \
         --border-label=" Import Cookies & Logins " \
-        --prompt="  " \
-        --header="Copy cookies, logins & site data into this app • Esc to skip") || return 1
+        --prompt=" ❯ ") || return 1
 
     idx="${sel%%$'\t'*}"
     [ "$idx" = "SKIP" ] && return 0
     chosen_source_profile="${p_paths[$idx]}"
     return 0
+}
+
+# اختيار واستيراد إضافات محددة أو جميع الإضافات من بروفايل Firefox / Zen
+tui_import_firefox_extensions() {
+    local browser="$1" dst_profile="$2"
+    local i list="" sel line idx selected_files=()
+
+    tui_pick_source_profile "$browser" 0 || return 1
+    [ -n "$chosen_source_profile" ] || return 1
+
+    if ! find_firefox_extensions "$chosen_source_profile"; then
+        clear
+        echo -e "${CLR_WARN}No extensions found in: $chosen_source_profile${CLR_RESET}"
+        tui_pause
+        return 1
+    fi
+
+    list+="ALL"$'\t'"★  All Extensions (${#e_files[@]} add-ons)"$'\n'
+    for i in "${!e_files[@]}"; do
+        list+="${i}"$'\t'"⊕  ${e_names[$i]}"$'\n'
+    done
+
+    sel=$(printf '%s' "$list" | tui_fzf \
+        --multi \
+        --bind="tab:toggle+down,btab:toggle+up,ctrl-a:toggle-all,ctrl-space:toggle+down" \
+        --delimiter=$'\t' \
+        --with-nth=2 \
+        --border-label=" Select Extensions " \
+        --prompt=" ❯ ") || return 1
+
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        idx="${line%%$'\t'*}"
+        if [ "$idx" = "ALL" ]; then
+            selected_files=("${e_files[@]}")
+            break
+        fi
+        selected_files+=("${e_files[$idx]}")
+    done <<< "$sel"
+
+    clear
+    import_firefox_extensions "$chosen_source_profile" "$dst_profile" "${selected_files[@]}"
+    echo -e "${CLR_SUCCESS}Extensions imported. Restart the app to activate them.${CLR_RESET}"
+    tui_pause
+}
+
+# اختيار وحذف إضافات مثبتة داخل بروفايل التطبيق عبر fzf
+tui_remove_firefox_extensions() {
+    local dst_profile="$1"
+    local i list="" sel line idx selected_files=()
+
+    if ! find_firefox_extensions "$dst_profile"; then
+        clear
+        echo -e "${CLR_WARN}No extensions installed in this app.${CLR_RESET}"
+        tui_pause
+        return 1
+    fi
+
+    list+="ALL"$'\t'"×  Remove All Extensions (${#e_files[@]} add-ons)"$'\n'
+    for i in "${!e_files[@]}"; do
+        list+="${i}"$'\t'"×  ${e_names[$i]}"$'\n'
+    done
+
+    sel=$(printf '%s' "$list" | tui_fzf \
+        --multi \
+        --bind="tab:toggle+down,btab:toggle+up,ctrl-a:toggle-all,ctrl-space:toggle+down" \
+        --delimiter=$'\t' \
+        --with-nth=2 \
+        --border-label=" Remove Extensions " \
+        --prompt=" ❯ ") || return 1
+
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        idx="${line%%$'\t'*}"
+        if [ "$idx" = "ALL" ]; then
+            selected_files=("${e_files[@]}")
+            break
+        fi
+        selected_files+=("${e_files[$idx]}")
+    done <<< "$sel"
+
+    clear
+    remove_firefox_extensions "$dst_profile" "${selected_files[@]}"
+    echo -e "${CLR_SUCCESS}Extensions removed. Restart the app to apply.${CLR_RESET}"
+    tui_pause
 }
 
 # اختيار بروفايل التشغيل لتطبيقات Firefox / Zen تلقائيًا عبر fzf
@@ -1138,8 +1421,7 @@ tui_pick_firefox_profile_target() {
         --delimiter=$'\t' \
         --with-nth=2 \
         --border-label=" Select Profile " \
-        --prompt="  " \
-        --header="Auto-detected profiles for $browser • Esc to cancel") || return 1
+        --prompt=" ❯ ") || return 1
 
     idx="${sel%%$'\t'*}"
     case "$idx" in
@@ -1189,8 +1471,7 @@ tui_pick_chromium_profile() {
         --delimiter=$'\t' \
         --with-nth=2 \
         --border-label=" Select Browser Profile " \
-        --prompt="  " \
-        --header="Auto-detected profiles for $browser • Esc to cancel") || return 1
+        --prompt=" ❯ ") || return 1
 
     idx="${sel%%$'\t'*}"
     case "$idx" in
@@ -1215,10 +1496,11 @@ tui_pick_chromium_profile() {
     return 0
 }
 
-# اختيار تطبيق من القائمة مع معاينة مباشرة
+# اختيار تطبيق واحد أو عدة تطبيقات من القائمة مع معاينة مباشرة
 tui_pick_app() {
     local prompt_label="${1:-Select App}"
-    local files f name url list="" sel self
+    local files f name list="" sel line self
+    picked_app_files=()
     shopt -s nullglob
     files=("$apps"/wta-*.desktop)
 
@@ -1232,22 +1514,128 @@ tui_pick_app() {
     self=$(realpath "$0" 2>/dev/null || command -v "$0" 2>/dev/null || echo "$0")
 
     for f in "${files[@]}"; do
+        local br bshort
         name=$(app_get_name "$f")
-        url=$(app_get_url "$f")
-        list+="${name}  (${url})"$'\t'"${f}"$'\n'
+        br=$(app_get_browser "$f")
+        bshort=$(basename "${br%% *}" | sed -E 's/(-bin|-browser|-stable)$//')
+        list+="$(printf '%-22s  (%s)' "$name" "$bshort")"$'\t'"${f}"$'\n'
     done
 
     sel=$(printf '%s' "$list" | tui_fzf \
+        --multi \
+        --bind="tab:toggle+down,btab:toggle+up,ctrl-a:toggle-all,ctrl-space:toggle+down" \
         --delimiter=$'\t' \
         --with-nth=1 \
         --border-label=" $prompt_label " \
         --preview="'$self' --_preview {2}" \
         --preview-window="right:55%:wrap:border-rounded" \
-        --prompt="  " \
-        --header="Arrows to navigate • Type to filter • Esc to go back") || return 1
+        --prompt=" ❯ ") || return 1
 
-    picked_app_file="${sel#*$'\t'}"
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        picked_app_files+=("${line#*$'\t'}")
+    done <<< "$sel"
+
+    [ ${#picked_app_files[@]} -gt 0 ] || return 1
+    picked_app_file="${picked_app_files[0]}"
     return 0
+}
+
+# قائمة إجراءات جماعية عند تحديد أكثر من تطبيق
+tui_manage_bulk_apps() {
+    local files=("$@")
+    local count=${#files[@]} f br has_ff=0 choice ans names=""
+
+    for f in "${files[@]}"; do
+        br=$(app_get_browser "$f")
+        is_firefox "$br" && has_ff=1
+        names+="  - $(app_get_name "$f")\n"
+    done
+
+    local opts=(
+        "▶  Launch Selected Apps ($count)"
+    )
+    [ "$has_ff" -eq 1 ] && opts+=("⊕  Import Extensions to Selected Firefox/Zen Apps")
+    opts+=(
+        "×  Remove Selected Apps ($count)"
+        "←  Back"
+    )
+
+    choice=$(printf '%s\n' "${opts[@]}" | tui_fzf \
+        --border-label=" $count Apps Selected " \
+        --prompt=" ❯ ") || return 0
+
+    case "$choice" in
+        *"Launch Selected"*)
+            for f in "${files[@]}"; do
+                launch_app_file "$f"
+            done
+            clear
+            echo -e "${CLR_SUCCESS}Launched $count apps.${CLR_RESET}"
+            sleep 1
+            ;;
+        *"Import Extensions"*)
+            local ff_browser=""
+            for f in "${files[@]}"; do
+                br=$(app_get_browser "$f")
+                if is_firefox "$br"; then ff_browser="$br"; break; fi
+            done
+            if tui_pick_source_profile "$ff_browser" 0 && [ -n "$chosen_source_profile" ]; then
+                if find_firefox_extensions "$chosen_source_profile"; then
+                    local i list="" sel line idx selected_files=()
+                    list+="ALL"$'\t'"★  All Extensions (${#e_files[@]} add-ons)"$'\n'
+                    for i in "${!e_files[@]}"; do
+                        list+="${i}"$'\t'"⊕  ${e_names[$i]}"$'\n'
+                    done
+                    sel=$(printf '%s' "$list" | tui_fzf \
+                        --multi \
+                        --bind="tab:toggle+down,btab:toggle+up,ctrl-a:toggle-all,ctrl-space:toggle+down" \
+                        --delimiter=$'\t' \
+                        --with-nth=2 \
+                        --border-label=" Select Extensions " \
+                        --prompt=" ❯ ") || return 0
+                    while IFS= read -r line; do
+                        [ -n "$line" ] || continue
+                        idx="${line%%$'\t'*}"
+                        if [ "$idx" = "ALL" ]; then
+                            selected_files=("${e_files[@]}")
+                            break
+                        fi
+                        selected_files+=("${e_files[$idx]}")
+                    done <<< "$sel"
+                    clear
+                    for f in "${files[@]}"; do
+                        br=$(app_get_browser "$f")
+                        is_firefox "$br" || continue
+                        local slug prof
+                        slug=$(basename "$f" .desktop); slug="${slug#wta-}"
+                        prof=$(app_get_profile "$f"); [ -z "$prof" ] && prof="$profiles/$slug"
+                        echo -e "${CLR_PRIMARY}→ $(app_get_name "$f")${CLR_RESET}"
+                        import_firefox_extensions "$chosen_source_profile" "$prof" "${selected_files[@]}"
+                    done
+                    echo ""
+                    echo -e "${CLR_SUCCESS}Done. Restart apps to activate extensions.${CLR_RESET}"
+                    tui_pause
+                fi
+            fi
+            ;;
+        *"Remove Selected"*)
+            clear
+            echo -e "${CLR_DANGER}Apps to remove ($count):${CLR_RESET}"
+            printf '%b\n' "$names"
+            echo -e -n "${CLR_DANGER}Remove all $count selected apps? [y/N]:${CLR_RESET} "
+            read -r ans
+            case "$ans" in
+                y|Y|yes|YES)
+                    for f in "${files[@]}"; do
+                        remove_app_file "$f"
+                    done
+                    echo -e "${CLR_SUCCESS}Removed $count apps.${CLR_RESET}"
+                    tui_pause
+                    ;;
+            esac
+            ;;
+    esac
 }
 
 # قائمة تعديل وإدارة تطبيق محدد
@@ -1274,8 +1662,15 @@ tui_manage_app() {
         if is_firefox "$browser"; then
             opts+=(
                 "⤓  Import Cookies & Logins from Profile"
-                "⊞  Change Profile"
+                "⊕  Import Extensions (uBlock, etc.)"
             )
+            if [ -d "$profile/extensions" ]; then
+                local _xpis=()
+                shopt -s nullglob
+                _xpis=("$profile/extensions"/*.xpi)
+                [ ${#_xpis[@]} -gt 0 ] && opts+=("×  Remove Extensions")
+            fi
+            opts+=("⊞  Change Profile")
         else
             opts+=("⊞  Change Profile")
         fi
@@ -1363,6 +1758,14 @@ tui_manage_app() {
                     echo -e "${CLR_SUCCESS}Session imported successfully.${CLR_RESET}"
                     tui_pause
                 fi
+                ;;
+            *"Import Extensions"*)
+                local target_prof="${profile:-$profiles/$slug}"
+                tui_import_firefox_extensions "$browser" "$target_prof"
+                ;;
+            *"Remove Extensions"*)
+                local target_prof="${profile:-$profiles/$slug}"
+                tui_remove_firefox_extensions "$target_prof"
                 ;;
             *"Change Profile"*)
                 if is_firefox "$browser"; then
@@ -1455,6 +1858,31 @@ tui_create() {
     tui_pause
 }
 
+# عرض اختصارات لوحة المفاتيح بشكل مرتب
+tui_keybinds() {
+    clear
+    echo ""
+    echo -e "  ${CLR_PRIMARY}Keybinds${CLR_RESET}"
+    echo -e "  ${CLR_MUTED}────────────────────────────────────────────${CLR_RESET}"
+    echo ""
+    echo -e "  ${CLR_ACCENT}Navigation${CLR_RESET}"
+    echo -e "  ${CLR_TEXT}↑ / ↓${CLR_RESET}             Move up / down (cycles)"
+    echo -e "  ${CLR_TEXT}Type${CLR_RESET}              Filter list"
+    echo -e "  ${CLR_TEXT}Enter${CLR_RESET}             Confirm / open"
+    echo -e "  ${CLR_TEXT}Esc${CLR_RESET}               Go back / exit"
+    echo ""
+    echo -e "  ${CLR_ACCENT}Multi-Select (Apps & Extensions)${CLR_RESET}"
+    echo -e "  ${CLR_TEXT}Tab${CLR_RESET}               Toggle select (✓) & move down"
+    echo -e "  ${CLR_TEXT}Shift + Tab${CLR_RESET}       Toggle select (✓) & move up"
+    echo -e "  ${CLR_TEXT}Ctrl + Space${CLR_RESET}      Toggle select (✓) & move down"
+    echo -e "  ${CLR_TEXT}Ctrl + A${CLR_RESET}          Select / deselect all"
+    echo ""
+    echo -e "  ${CLR_ACCENT}Inside Firefox / Zen Web Apps${CLR_RESET}"
+    echo -e "  ${CLR_TEXT}Ctrl + Shift + A${CLR_RESET}  Open Add-ons manager (about:addons)"
+    echo ""
+    tui_pause
+}
+
 # القائمة الرئيسية للواجهة التفاعلية
 tui_main() {
     local choice options
@@ -1467,14 +1895,14 @@ tui_main() {
             "+  Create New App"
             "≡  Browse & Manage Apps"
             "$desktop_opt"
+            "?  Keybinds"
             "↻  Update WTA"
             "←  Exit"
         )
 
         choice=$(printf '%s\n' "${options[@]}" | tui_fzf \
             --border-label=" WTA " \
-            --prompt="  " \
-            --header="Arrows to navigate • Type to filter • Esc to exit") || { clear; exit 0; }
+            --prompt=" ❯ ") || { clear; exit 0; }
 
         case "$choice" in
             *"Create New App"*)
@@ -1482,7 +1910,11 @@ tui_main() {
                 ;;
             *"Browse & Manage"*)
                 while tui_pick_app "Select App"; do
-                    tui_manage_app "$picked_app_file"
+                    if [ ${#picked_app_files[@]} -gt 1 ]; then
+                        tui_manage_bulk_apps "${picked_app_files[@]}"
+                    else
+                        tui_manage_app "$picked_app_file"
+                    fi
                 done
                 ;;
             *"Add WTA to App Launcher"*)
@@ -1494,6 +1926,9 @@ tui_main() {
                 clear
                 remove_wta_desktop
                 tui_pause
+                ;;
+            *"Keybinds"*)
+                tui_keybinds
                 ;;
             *"Update WTA"*)
                 clear
