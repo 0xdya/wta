@@ -524,9 +524,6 @@ import_firefox_session() {
     else
         echo "No session files found in: $src"
     fi
-
-    # نقل الإضافات (مثل uBlock Origin) تلقائيًا عند استيراد الجلسة
-    import_firefox_extensions "$src" "$dst"
 }
 
 # تفعيل التحميل التلقائي للإضافات داخل بروفايل Firefox / Zen
