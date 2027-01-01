@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-VERSION="2.1.1"
+VERSION="2.1.2"
 apps="$HOME/.local/share/applications"
 icons="$HOME/.local/share/icons/wta"
 profiles="$HOME/.local/share/wta/profiles"
@@ -1466,8 +1466,6 @@ tui_main() {
         options=(
             "+  Create New App"
             "≡  Browse & Manage Apps"
-            "✎  Edit Existing App"
-            "×  Remove App"
             "$desktop_opt"
             "↻  Update WTA"
             "←  Exit"
@@ -1482,26 +1480,10 @@ tui_main() {
             *"Create New App"*)
                 tui_create
                 ;;
-            *"Browse & Manage"*|*"Edit Existing App"*)
+            *"Browse & Manage"*)
                 while tui_pick_app "Select App"; do
                     tui_manage_app "$picked_app_file"
                 done
-                ;;
-            *"Remove App"*)
-                if tui_pick_app "Remove App"; then
-                    local rname ans
-                    rname=$(app_get_name "$picked_app_file")
-                    clear
-                    echo -e -n "${CLR_DANGER}Remove '$rname'? [y/N]:${CLR_RESET} "
-                    read -r ans
-                    case "$ans" in
-                        y|Y|yes|YES)
-                            remove_app_file "$picked_app_file"
-                            echo -e "${CLR_SUCCESS}App removed.${CLR_RESET}"
-                            tui_pause
-                            ;;
-                    esac
-                fi
                 ;;
             *"Add WTA to App Launcher"*)
                 clear
