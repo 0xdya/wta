@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-VERSION="2.1.3"
+VERSION="2.1.4"
 apps="$HOME/.local/share/applications"
 icons="$HOME/.local/share/icons/wta"
 profiles="$HOME/.local/share/wta/profiles"
